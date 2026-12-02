@@ -55,15 +55,11 @@ If a field is not in this table, it is not uploaded.
 | `projects` | int | distinct projects touched | **count only — names/paths never sent** |
 | `files_touched` | int | distinct files touched | **count only — names/paths never sent** |
 
-## Skills (Claude Code / Cowork only)
+## Retired Skill Fields
 
-| Field | Type | Contents | Privacy note |
-| --- | --- | --- | --- |
-| `skill_breakdown` | array | `{skill_key, skill_name, source, count, last_used}` | names/keys from `SKILL.md` frontmatter — metadata that skill authors publish by design |
-| `installed_skills` | array | installed skill inventory (key, name, description, scope, origin repo) | `origin_repo` is the `owner/repo` slug inferred from the skill's git remote — never a full URL, never credentials, never local paths |
-| `installed_skill_snapshots` | array | `{source, scope, skill_keys}` | |
+As of the 2026-12-02 Claude/Cowork collector release, `skill_breakdown`, `installed_skills`, and `installed_skill_snapshots` are no longer collected or uploaded. Skill directories and `SKILL.md` files are no longer scanned. Ordinary token, time, message and tool-call counts continue, including the generic `Skill` tool name without its arguments or invoked skill name.
 
-> If you keep private skills whose *names* you consider sensitive, note that skill names and `SKILL.md` description lines are uploaded as part of the inventory. Skill body content is never read beyond frontmatter metadata, and never uploaded.
+The companion server update ignores these fields from older clients before persistence and upload fingerprinting, without rejecting their ordinary usage statistics. No consent switch is introduced. Removing upload support does not itself purge old server records; that is a separate deployment task.
 
 ## Inventory Mode
 

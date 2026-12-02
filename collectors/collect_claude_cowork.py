@@ -22,7 +22,9 @@ except Exception as error:  # pragma: no cover - only hit on broken installs
     sys.exit(0)
 
 
-__version__ = "1.3.4-cowork.2"
+__version__ = "2026-12-02:cowork.3"
+# Retiring metadata does not require replaying already acknowledged statistics.
+COWORK_SYNC_STATE_VERSION = "1.3.4-cowork.2"
 
 AGENTBOARD_DIR = os.path.expanduser("~/.agentboard")
 HOST_ID = getattr(claude_collect, "HOST_ID", "unknown")
@@ -104,7 +106,7 @@ def load_sync_state():
     if not isinstance(raw_state, dict):
         return {}, False
 
-    if raw_state.get("_collector_version") != __version__:
+    if raw_state.get("_collector_version") != COWORK_SYNC_STATE_VERSION:
         log_sync(f"collector upgraded to {__version__}; invalidating sync cache")
         return {}, True
 
@@ -118,7 +120,7 @@ def save_sync_state(state):
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
     with open(STATE_PATH, "w", encoding="utf-8") as f:
         json.dump(
-            {"_collector_version": __version__, "files": state},
+            {"_collector_version": COWORK_SYNC_STATE_VERSION, "files": state},
             f,
             indent=2,
             sort_keys=True,
@@ -255,7 +257,7 @@ def namespaced_session_id(session_id):
     return f"cowork:{session_id}"
 
 
-def post_session(config, session_id, date_str, stats, installed_skills=None, full_rescan=False):
+def post_session(config, session_id, date_str, stats, full_rescan=False):
     payload = {
         "token": config["token"],
         "device_name": config.get("device_name", ""),
@@ -282,9 +284,6 @@ def post_session(config, session_id, date_str, stats, installed_skills=None, ful
         "projects": stats["projects"],
         "tool_calls": stats["tool_calls"],
         "tool_breakdown": stats.get("tool_breakdown", []),
-        "skill_breakdown": stats.get("skill_breakdown", []),
-        "installed_skills": installed_skills or [],
-        "installed_skill_snapshots": [],
         "collector_version": __version__,
         "full_rescan": full_rescan,
         "files_touched": stats["files_touched"],
@@ -312,15 +311,6 @@ def build_stats_from_day(data, max_minutes):
         else 0
     )
 
-    skill_counts = data.get("skill_counts", {})
-    skill_last_used = data.get("skill_last_used", {})
-    if hasattr(claude_collect, "build_skill_breakdown"):
-        skill_breakdown = claude_collect.build_skill_breakdown(
-            skill_counts, skill_last_used
-        )
-    else:
-        skill_breakdown = []
-
     return {
         "coding_time_mins": coding_time_mins,
         "ai_time_mins": ai_time_mins,
@@ -343,24 +333,11 @@ def build_stats_from_day(data, max_minutes):
         "tool_breakdown": claude_collect.build_tool_breakdown(
             data.get("tool_counts", {})
         ),
-        "skill_breakdown": skill_breakdown,
         "files_touched": len(data.get("files_touched", [])),
         "first_event_at": events[0][1].isoformat(),
         "last_event_at": events[-1][1].isoformat(),
         "engaged_windows": claude_collect.windows_to_payload(windows),
     }
-
-
-def collect_installed_skills_payload(project_roots):
-    if not (
-        hasattr(claude_collect, "collect_installed_skills")
-        and hasattr(claude_collect, "get_inventory_upload_payload")
-    ):
-        return []
-    installed_skills = claude_collect.collect_installed_skills(sorted(project_roots))
-    return claude_collect.get_inventory_upload_payload(
-        installed_skills, sorted(project_roots)
-    )
 
 
 def parse_session(entry):
@@ -512,22 +489,7 @@ def sync_mode(cowork_dir="", verbose=False, force_rescan=False):
             continue
 
         try:
-            day_stats, raw_days = parse_session(entry)
-            project_roots = {
-                project
-                for data in raw_days.values()
-                for project in data.get("projects", set())
-                if project and os.path.isdir(project)
-            }
-            project_roots.update(
-                os.path.abspath(os.path.expanduser(path))
-                for path in entry.get("selected_folders", [])
-                if isinstance(path, str)
-                and path
-                and os.path.isdir(os.path.abspath(os.path.expanduser(path)))
-            )
-            installed_skills_payload = collect_installed_skills_payload(project_roots)
-
+            day_stats, _raw_days = parse_session(entry)
             for date_str, stats in day_stats.items():
                 if verbose:
                     log_sync(
@@ -545,7 +507,6 @@ def sync_mode(cowork_dir="", verbose=False, force_rescan=False):
                     entry["session_id"],
                     date_str,
                     stats,
-                    installed_skills=installed_skills_payload,
                     full_rescan=full_rescan_mode,
                 )
                 synced += 1

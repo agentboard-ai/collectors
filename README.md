@@ -39,7 +39,6 @@ AgentBoard uploads **aggregate usage metadata only**:
 - message counts, tool call counts, top tool **names** with counts
 - lines added / removed (counts from edit tools)
 - **counts** of projects and files touched — never their names or paths
-- skill usage (Claude Code): skill names/keys from public `SKILL.md` metadata and usage counts
 - collector version
 
 ## What Never Leaves Your Machine
