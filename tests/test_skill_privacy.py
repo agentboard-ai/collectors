@@ -3,6 +3,8 @@ import builtins
 import contextlib
 import importlib.util
 import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 import json
 import os
 from pathlib import Path
@@ -48,6 +50,7 @@ class SkillPrivacyTest(unittest.TestCase):
         self.cowork.STATE_PATH = str(self.root / 'cowork-state.json')
         self.config = {'api': 'https://example.invalid/api/checkin', 'token': 'synthetic-token'}
         self.c.load_config = lambda: self.config
+        self.real_post_checkin = self.c.post_checkin
         self.c.post_checkin = mock.Mock(side_effect=lambda api, payload: {'checkin': {}, 'reasoning_version': payload.get('reasoning_version')})
         for base in (self.root / '.claude', self.root / '.codex', self.project / '.claude', self.project / '.codex'):
             path = base / 'skills' / PRIVATE / 'SKILL.md'
@@ -140,6 +143,38 @@ class SkillPrivacyTest(unittest.TestCase):
             self.c.post_checkin.reset_mock()
             module.post_session(self.config, 'synthetic', '2026-12-01', stats)
             self.assert_stats(self.c.post_checkin.call_args.args[1])
+
+    def test_real_http_upload_retry_and_cache_preserve_counts_without_private_fields(self):
+        payloads = []
+        class Capture(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                payloads.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                self.send_response(503 if len(payloads) == 1 else 200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({'checkin': {}, 'reasoning_version': payloads[-1].get('reasoning_version')}).encode())
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Capture)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            config = dict(self.config, api='http://127.0.0.1:%d/api/checkin' % server.server_port)
+            stats = self.c.parse_transcript(str(self.transcript), str(self.project))['2026-12-01']
+            with mock.patch.object(self.c, 'post_checkin', self.real_post_checkin):
+                with self.assertRaises(RuntimeError):
+                    self.c.post_session(config, 'wire-fixture', '2026-12-01', stats)
+                self.c.post_session(config, 'wire-fixture', '2026-12-01', stats)
+                cached = self.c.post_session(config, 'wire-fixture', '2026-12-01', stats)
+                self.assertEqual(cached['skipped'], 'unchanged_payload')
+                self.cowork.post_session(config, 'wire-cowork', '2026-12-01', stats)
+            self.assertEqual(len(payloads), 3)  # Failed attempt, retry, Cowork; no cached re-upload.
+            for payload in payloads:
+                self.assert_stats(payload)
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+            server.server_close()
 
     def test_cowork_upgrade_preserves_old_acknowledged_file_state(self):
         Path(self.cowork.STATE_PATH).write_text(json.dumps({'_collector_version': '1.3.4-cowork.2', 'files': {'synthetic': '1:2'}}))
