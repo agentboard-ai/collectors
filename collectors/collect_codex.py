@@ -8,17 +8,23 @@ prompts, or responses.
 """
 
 import glob
+import hashlib
+import io
 import json
 import os
 import platform as platform_module
 import re
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 MAX_MINS_PER_DAY = 960
@@ -27,11 +33,21 @@ HUMAN_TOKENS_PER_MIN = 300
 SYNC_INTERVAL_SECS = 300
 CODEX_IDLE_GAP_SECS = 10 * 60
 SESSION_TAIL_SECS = 2 * 60
-AGENTBOARD_SCRIPT_RELEASE = "2026-04-30"
+AGENTBOARD_SCRIPT_RELEASE = "2026-12-02"
 __version__ = AGENTBOARD_SCRIPT_RELEASE
-CODEX_SYNC_STATE_VERSION = f"{AGENTBOARD_SCRIPT_RELEASE}:codex-replay.1"
+CODEX_MEASUREMENT_VERSION = "codex-v2-shadow.7"
+CODEX_MEASUREMENT_REVISION = 7
+# Transport-only releases preserve parser signatures; bump this date when
+# historical metrics must be reparsed. Measurement revisions still invalidate.
+CODEX_SYNC_STATE_VERSION = f"2026-09-16:{CODEX_MEASUREMENT_VERSION}"
+SHADOW_SETTLED_STATUSES = (
+    "accepted",
+    "already_current",
+    "rejected_older_revision",
+)
 CODEX_REPLAY_GAP_SECS = 10
 CODEX_REPLAY_MIN_EVENTS = 100
+CODEX_MESSAGE_MIRROR_WINDOW_SECS = 1
 CODEX_PROVIDER_TOTAL_POLICY_START_DATE = "2026-04-21"
 PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$")
 COMMON_CA_BUNDLE_PATHS = (
@@ -268,6 +284,16 @@ def new_day():
         "output_tokens": 0,
         "cache_read_tokens": 0,
         "cache_creation_tokens": 0,
+        "effective_input_tokens": 0,
+        "effective_output_tokens": 0,
+        "effective_cache_read_tokens": 0,
+        "unattributed_input_tokens": 0,
+        "unattributed_output_tokens": 0,
+        "unattributed_cache_read_tokens": 0,
+        "accounting_methods": set(),
+        "token_event_count": 0,
+        "counter_epoch_count": 0,
+        "has_unresolved_lineage": False,
         "user_msgs": 0,
         "assistant_msgs": 0,
         "lines_added": 0,
@@ -294,10 +320,64 @@ def safe_int(value):
         return 0
 
 
-def load_session_entries(session_file):
+class CompressedRolloutError(RuntimeError):
+    pass
+
+
+def zstd_module():
+    try:
+        from compression import zstd
+        return zstd
+    except ImportError:
+        return None
+
+
+@contextmanager
+def open_session_file(session_file):
+    if not str(session_file).endswith(".jsonl.zst"):
+        with open(session_file, "r", encoding="utf-8") as stream:
+            yield stream
+        return
+
+    decoder = zstd_module()
+    if decoder is not None:
+        try:
+            with decoder.open(session_file, "rt", encoding="utf-8") as stream:
+                yield stream
+        except (OSError, EOFError, decoder.ZstdError) as error:
+            raise CompressedRolloutError("Cannot decompress Codex rollout") from error
+        return
+
+    executable = shutil.which("zstd")
+    if not executable:
+        raise CompressedRolloutError(
+            "Compressed Codex rollout requires compression.zstd or the zstd executable"
+        )
+    # Drain stderr to a file so an error cannot fill a pipe and block stdout.
+    # Never invoke a shell or overwrite the original compressed rollout.
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(
+            [executable, "-q", "-d", "-c", "--", os.fspath(session_file)],
+            stdout=subprocess.PIPE,
+            stderr=errors,
+        )
+        try:
+            with io.TextIOWrapper(process.stdout, encoding="utf-8") as stream:
+                yield stream
+            if process.wait() != 0:
+                raise CompressedRolloutError("zstd could not decompress Codex rollout")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+def load_session_entries(session_file, snapshot=None):
     entries = []
-    with open(session_file, "r", encoding="utf-8") as f:
+    digest = hashlib.sha256()
+    with open_session_file(session_file) as f:
         for line_number, line in enumerate(f, start=1):
+            digest.update(line.encode("utf-8"))
             line = line.strip()
             if not line:
                 continue
@@ -313,7 +393,60 @@ def load_session_entries(session_file):
 
             entries.append((line_number, entry, ts))
 
+    if snapshot is not None:
+        session_id = primary_session_metadata(entries).get("id")
+        snapshot["identity"] = (
+            f"session:{session_id}" if session_id
+            else f"file:{logical_rollout_path(session_file)}"
+        )
+        snapshot["digest"] = digest.hexdigest()
     return entries
+
+
+def scan_report():
+    return {"errors": 0, "compressed_files_failed": 0, "duplicate_files": 0}
+
+
+def record_scan_error(report, session_file):
+    report["errors"] += 1
+    if str(session_file).endswith(".jsonl.zst"):
+        report["compressed_files_failed"] += 1
+
+
+def warn_incomplete_scan(report):
+    if report["errors"]:
+        print(
+            f"AgentBoard: incomplete Codex scan ({report['errors']} files failed, "
+            f"{report['compressed_files_failed']} compressed). Check log errors, "
+            "decoder availability (compression.zstd or zstd), and file integrity.",
+            file=sys.stderr,
+        )
+
+
+def is_duplicate_snapshot(snapshot, seen):
+    identity, digest = snapshot["identity"], snapshot["digest"]
+    previous = seen.get(identity)
+    if previous is not None and previous != digest:
+        raise RuntimeError("Conflicting Codex rollout copies; resolve before retrying")
+    seen[identity] = digest
+    return previous is not None
+
+
+def is_snapshot_state(value):
+    return isinstance(value, dict) and all(
+        isinstance(value.get(key), str) and value[key]
+        for key in ("signature", "identity", "digest")
+    )
+
+
+def usage_tuple(value):
+    if not isinstance(value, dict):
+        value = {}
+    return (
+        safe_int(value.get("input_tokens", 0)),
+        safe_int(value.get("output_tokens", 0)),
+        safe_int(value.get("cached_input_tokens", 0)),
+    )
 
 
 def token_usage_from_entry(entry):
@@ -324,18 +457,229 @@ def token_usage_from_entry(entry):
     if payload.get("type") != "token_count":
         return None
 
-    info = payload.get("info") or {}
+    info = payload.get("info")
     if not isinstance(info, dict):
-        info = {}
-    total_usage = info.get("total_token_usage") or {}
-    if not isinstance(total_usage, dict):
-        total_usage = {}
+        return None
+    total_usage = usage_tuple(info.get("total_token_usage"))
+    raw_last_usage = info.get("last_token_usage")
+    last_usage = usage_tuple(raw_last_usage) if isinstance(raw_last_usage, dict) else None
 
-    return (
-        safe_int(total_usage.get("input_tokens", 0)),
-        safe_int(total_usage.get("output_tokens", 0)),
-        safe_int(total_usage.get("cached_input_tokens", 0)),
+    return {"total": total_usage, "last": last_usage}
+
+
+def rollout_ordinal(entry):
+    value = entry.get("ordinal")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def metadata_has_subagent_signal(value):
+    if isinstance(value, str):
+        text = value.lower()
+    elif isinstance(value, (dict, list)):
+        try:
+            text = json.dumps(value, sort_keys=True).lower()
+        except (TypeError, ValueError):
+            return False
+    else:
+        return False
+    return "subagent" in text or "sub_agent" in text
+
+
+def session_lineage_plan(entries, skip_before_line):
+    session_meta = None
+    for _, entry, _ in entries:
+        if entry.get("type") == "session_meta":
+            payload = entry.get("payload", {})
+            session_meta = payload if isinstance(payload, dict) else {}
+            break
+
+    if session_meta is None:
+        return {"mode": "standard", "boundary": None}
+
+    boundary_value = session_meta.get("subagent_history_start_ordinal")
+    boundary = (
+        boundary_value
+        if isinstance(boundary_value, int)
+        and not isinstance(boundary_value, bool)
+        and boundary_value >= 1
+        else None
     )
+    if boundary is not None:
+        token_ordinals = [
+            rollout_ordinal(entry)
+            for _, entry, _ in entries
+            if token_usage_from_entry(entry) is not None
+        ]
+        ordinals_are_complete = all(value is not None for value in token_ordinals)
+        ordinals_are_ordered = ordinals_are_complete and all(
+            token_ordinals[index] < token_ordinals[index + 1]
+            for index in range(len(token_ordinals) - 1)
+        )
+        if ordinals_are_complete and ordinals_are_ordered:
+            return {"mode": "ordinal_boundary", "boundary": boundary}
+        return {"mode": "unresolved_lineage", "boundary": None}
+
+    # A successful legacy replay-gap split already isolated the local suffix.
+    if skip_before_line not in (1, sys.maxsize):
+        return {"mode": "legacy_gap_boundary", "boundary": None}
+
+    history_base = session_meta.get("history_base")
+    forked_from_id = session_meta.get("forked_from_id")
+    parent_thread_id = session_meta.get("parent_thread_id")
+    history_mode = str(session_meta.get("history_mode") or "legacy").lower()
+    has_subagent_signal = any(
+        metadata_has_subagent_signal(session_meta.get(key))
+        for key in ("thread_source", "source", "originator")
+    )
+
+    # Referenced paginated forks keep inherited records in the parent rollout, so
+    # this physical file contains only local records and is safe to measure.
+    if history_mode == "paginated" and isinstance(history_base, dict):
+        return {"mode": "referenced_history", "boundary": None}
+
+    # Legacy copied forks do not carry ordinals or a durable local-history
+    # boundary. Their token counters cannot be separated without guessing.
+    if forked_from_id or (
+        history_mode != "paginated" and (parent_thread_id or has_subagent_signal)
+    ):
+        return {
+            "mode": "unresolved_lineage",
+            "boundary": None,
+            "method": "legacy_fork_without_boundary",
+        }
+
+    return {"mode": "standard", "boundary": None}
+
+
+def derive_v2_usage(usage, previous_total):
+    total = usage["total"]
+    last = usage.get("last")
+    zero = (0, 0, 0)
+    last_is_valid = last is not None and all(
+        0 <= last[index] <= total[index] for index in range(3)
+    )
+
+    if previous_total is None:
+        effective = last if last_is_valid else zero
+        unattributed = tuple(
+            max(0, total[index] - effective[index]) for index in range(3)
+        )
+        method = "last_usage" if last_is_valid else "unattributed_baseline"
+        return effective, unattributed, total, method, True
+
+    if any(total[index] < previous_total[index] for index in range(3)):
+        effective = last if last_is_valid else zero
+        unattributed = tuple(
+            max(0, total[index] - effective[index]) for index in range(3)
+        )
+        method = "last_usage_after_reset" if last_is_valid else "unattributed_reset"
+        return effective, unattributed, total, method, True
+
+    delta = tuple(
+        max(0, total[index] - previous_total[index]) for index in range(3)
+    )
+    method = "duplicate_total" if delta == zero else "cumulative_delta"
+    return delta, zero, total, method, False
+
+
+def derive_unattributed_usage(usage, previous_total, method):
+    total = usage["total"]
+    zero = (0, 0, 0)
+    if previous_total is None or any(
+        total[index] < previous_total[index] for index in range(3)
+    ):
+        return zero, total, total, method, True
+
+    delta = tuple(
+        max(0, total[index] - previous_total[index]) for index in range(3)
+    )
+    return zero, delta, total, method, False
+
+
+def measurement_metadata(data):
+    unresolved_lineage = data.get("has_unresolved_lineage", False)
+    effective_total = data["effective_input_tokens"] + data["effective_output_tokens"]
+    unattributed_total = (
+        data["unattributed_input_tokens"] + data["unattributed_output_tokens"]
+    )
+    effective_is_unknown = unresolved_lineage or (
+        unattributed_total > 0 and effective_total == 0
+    )
+    if effective_is_unknown:
+        status = "unresolved"
+    elif unattributed_total > 0 and effective_total > 0:
+        status = "partial"
+    elif unattributed_total > 0:
+        status = "unresolved"
+    elif data["token_event_count"] > 0:
+        status = "verified"
+    else:
+        status = "empty"
+
+    methods = sorted(data["accounting_methods"])
+    digest_payload = {
+        "effective_input_tokens": (
+            None if effective_is_unknown else data["effective_input_tokens"]
+        ),
+        "effective_output_tokens": (
+            None if effective_is_unknown else data["effective_output_tokens"]
+        ),
+        "effective_cache_read_tokens": (
+            None if effective_is_unknown else data["effective_cache_read_tokens"]
+        ),
+        "effective_ai_time_mins": (
+            None
+            if effective_is_unknown
+            else (
+                max(
+                    1,
+                    int(data["effective_output_tokens"] / HUMAN_TOKENS_PER_MIN),
+                )
+                if data["effective_output_tokens"] > 0
+                else 0
+            )
+        ),
+        "unattributed_input_tokens": data["unattributed_input_tokens"],
+        "unattributed_output_tokens": data["unattributed_output_tokens"],
+        "unattributed_cache_read_tokens": data["unattributed_cache_read_tokens"],
+        "token_event_count": data["token_event_count"],
+        "counter_epoch_count": data["counter_epoch_count"],
+        "accounting_methods": methods,
+    }
+    digest = hashlib.sha256(
+        json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "measurement_version": CODEX_MEASUREMENT_VERSION,
+        "measurement_revision": CODEX_MEASUREMENT_REVISION,
+        "measurement_status": status,
+        "measurement_digest": digest,
+        "accounting_method": "+".join(methods) or "none",
+        "effective_provider_total_tokens": (
+            None if effective_is_unknown else effective_total
+        ),
+        "effective_input_tokens": (
+            None if effective_is_unknown else data["effective_input_tokens"]
+        ),
+        "effective_output_tokens": (
+            None if effective_is_unknown else data["effective_output_tokens"]
+        ),
+        "effective_cache_read_tokens": (
+            None if effective_is_unknown else data["effective_cache_read_tokens"]
+        ),
+        "effective_ai_time_mins": digest_payload["effective_ai_time_mins"],
+        "unattributed_tokens": unattributed_total,
+        "unattributed_input_tokens": data["unattributed_input_tokens"],
+        "unattributed_output_tokens": data["unattributed_output_tokens"],
+        "unattributed_cache_read_tokens": data["unattributed_cache_read_tokens"],
+        "token_event_count": data["token_event_count"],
+        "counter_epoch_count": data["counter_epoch_count"],
+    }
 
 
 def detect_replay_prefix(entries):
@@ -365,7 +709,7 @@ def detect_replay_prefix(entries):
 
         usage = token_usage_from_entry(entry)
         if usage:
-            total_input, total_output, total_cached = usage
+            total_input, total_output, total_cached = usage["total"]
             baseline_input = max(baseline_input, total_input)
             baseline_output = max(baseline_output, total_output)
             baseline_cached = max(baseline_cached, total_cached)
@@ -374,6 +718,271 @@ def detect_replay_prefix(entries):
         parsed_count += 1
 
     return sys.maxsize, (baseline_input, baseline_output, baseline_cached)
+
+
+def primary_session_metadata(entries):
+    """Return metadata for the physical rollout, before any inherited meta."""
+    for _, entry, _ in entries:
+        if entry.get("type") != "session_meta":
+            continue
+        payload = entry.get("payload", {})
+        return payload if isinstance(payload, dict) else {}
+    return {}
+
+
+def message_lineage_scope(entries, skip_before_line):
+    """Choose the strongest available boundary for locally-created messages.
+
+    Official paginated-history metadata takes precedence over the legacy replay
+    gap heuristic. Real paginated subagent rollouts can start with two session
+    metadata records and have no ten-second gap, while still providing an exact
+    local-history ordinal boundary.
+    """
+    session_meta = primary_session_metadata(entries)
+
+    boundary_value = session_meta.get("subagent_history_start_ordinal")
+    if (
+        isinstance(boundary_value, int)
+        and not isinstance(boundary_value, bool)
+        and boundary_value >= 1
+    ):
+        return {"mode": "ordinal_boundary", "boundary": boundary_value}
+
+    history_mode = str(session_meta.get("history_mode") or "legacy").lower()
+    history_base = session_meta.get("history_base")
+    if history_mode == "paginated" and isinstance(history_base, dict):
+        referenced_boundary = history_base.get("end_ordinal_exclusive")
+        if not (
+            isinstance(referenced_boundary, int)
+            and not isinstance(referenced_boundary, bool)
+            and referenced_boundary >= 0
+        ):
+            referenced_boundary = None
+        return {"mode": "referenced_history", "boundary": referenced_boundary}
+
+    leading_meta_count = 0
+    for _, entry, _ in entries:
+        if entry.get("type") != "session_meta":
+            break
+        leading_meta_count += 1
+
+    if leading_meta_count >= 2:
+        if skip_before_line == sys.maxsize:
+            return {"mode": "unresolved_replay", "boundary": None}
+        return {"mode": "legacy_gap_boundary", "boundary": skip_before_line}
+
+    return {"mode": "standard", "boundary": 1}
+
+
+def is_item_completed_message(entry):
+    if entry.get("type") != "event_msg":
+        return False
+    payload = entry.get("payload", {})
+    if payload.get("type") != "item_completed":
+        return False
+    item = payload.get("item", {})
+    return isinstance(item, dict) and item.get("type") in (
+        "UserMessage",
+        "AgentMessage",
+    )
+
+
+def message_entry_is_local(line_number, entry, scope, session_id, is_canonical):
+    payload = entry.get("payload", {})
+    thread_id = payload.get("thread_id") if is_canonical else None
+    if isinstance(thread_id, str) and thread_id and thread_id != session_id:
+        return False
+
+    mode = scope["mode"]
+    ordinal = rollout_ordinal(entry)
+    boundary = scope.get("boundary")
+
+    if mode == "ordinal_boundary":
+        if ordinal is not None:
+            return ordinal >= boundary
+        # Direct legacy events have no ownership field and cannot safely cross
+        # an ordinal boundary. A canonical item can be rescued by exact thread
+        # ownership when an older writer omitted its ordinal.
+        return is_canonical and thread_id == session_id
+
+    if mode == "referenced_history":
+        # history_base is a reference, not copied history: the physical file is
+        # the local suffix. Validate ordinals when present, but retain support
+        # for older suffix writers that omitted them.
+        if boundary is not None and ordinal is not None:
+            return ordinal >= boundary
+        return True
+
+    if mode == "legacy_gap_boundary":
+        return line_number >= boundary
+
+    if mode == "unresolved_replay":
+        # Even without a replay boundary, a completed item explicitly owned by
+        # this thread is local. Anonymous legacy direct events remain excluded.
+        return is_canonical and thread_id == session_id
+
+    return True
+
+
+def normalize_message_phase(value):
+    return value if isinstance(value, str) else ""
+
+
+def extract_message_candidates(entries, session_id, skip_before_line):
+    """Extract visible messages without reading or hashing their content."""
+    scope = message_lineage_scope(entries, skip_before_line)
+    canonical = []
+    legacy = []
+    active_turn_id = ""
+
+    for line_number, entry, ts in entries:
+        payload = entry.get("payload", {})
+        entry_type = entry.get("type")
+        payload_type = payload.get("type")
+
+        if entry_type == "event_msg" and payload_type == "task_started":
+            turn_id = payload.get("turn_id")
+            if isinstance(turn_id, str) and turn_id:
+                active_turn_id = turn_id
+        elif entry_type == "turn_context":
+            turn_id = payload.get("turn_id")
+            if isinstance(turn_id, str) and turn_id:
+                active_turn_id = turn_id
+
+        if is_item_completed_message(entry):
+            if not message_entry_is_local(
+                line_number, entry, scope, session_id, is_canonical=True
+            ):
+                continue
+            item = payload["item"]
+            role = "user" if item.get("type") == "UserMessage" else "assistant"
+            turn_id = payload.get("turn_id") or active_turn_id
+            if role == "user":
+                stable_id = item.get("client_id") or item.get("id")
+            else:
+                stable_id = item.get("id")
+            if isinstance(stable_id, str) and stable_id:
+                key = ("canonical", role, stable_id)
+            else:
+                ordinal = rollout_ordinal(entry)
+                key = (
+                    "canonical_fallback",
+                    session_id,
+                    turn_id,
+                    role,
+                    ordinal if ordinal is not None else line_number,
+                )
+            canonical.append(
+                {
+                    "key": key,
+                    "source": "canonical",
+                    "role": role,
+                    "turn_id": turn_id if isinstance(turn_id, str) else "",
+                    "phase": normalize_message_phase(item.get("phase")),
+                    "timestamp": ts,
+                    "line_number": line_number,
+                }
+            )
+        elif entry_type == "event_msg" and payload_type in (
+            "user_message",
+            "agent_message",
+        ):
+            if not message_entry_is_local(
+                line_number, entry, scope, session_id, is_canonical=False
+            ):
+                continue
+            role = "user" if payload_type == "user_message" else "assistant"
+            stable_id = payload.get("id")
+            ordinal = rollout_ordinal(entry)
+            if isinstance(stable_id, str) and stable_id:
+                key = ("legacy", role, stable_id)
+            elif ordinal is not None:
+                key = ("legacy_ordinal", session_id, role, ordinal)
+            else:
+                # Legacy direct records have no durable id. Their turn, phase,
+                # role, and timestamp form the strongest privacy-safe identity.
+                key = (
+                    "legacy_fallback",
+                    session_id,
+                    active_turn_id,
+                    role,
+                    normalize_message_phase(payload.get("phase")),
+                    ts.isoformat(),
+                )
+            legacy.append(
+                {
+                    "key": key,
+                    "source": "legacy",
+                    "role": role,
+                    "turn_id": active_turn_id,
+                    "phase": normalize_message_phase(payload.get("phase")),
+                    "timestamp": ts,
+                    "line_number": line_number,
+                }
+            )
+
+        if entry_type == "event_msg" and payload_type == "task_complete":
+            active_turn_id = ""
+
+    def unique_candidates(candidates):
+        unique = {}
+        for candidate in candidates:
+            unique.setdefault(candidate["key"], candidate)
+        return list(unique.values())
+
+    canonical = unique_candidates(canonical)
+    legacy = unique_candidates(legacy)
+    matched_legacy = set()
+
+    # Some writers briefly dual-write direct and item_completed messages. Match
+    # mirrors one-to-one rather than dropping every legacy record in that turn,
+    # so a distinct legacy commentary next to a canonical final is preserved.
+    for current in sorted(
+        canonical,
+        key=lambda candidate: (candidate["timestamp"], candidate["line_number"]),
+    ):
+        best_index = None
+        best_distance = None
+        for index, fallback in enumerate(legacy):
+            if index in matched_legacy or fallback["role"] != current["role"]:
+                continue
+            if (
+                current["turn_id"]
+                and fallback["turn_id"]
+                and current["turn_id"] != fallback["turn_id"]
+            ):
+                continue
+            if (
+                current["phase"]
+                and fallback["phase"]
+                and current["phase"] != fallback["phase"]
+            ):
+                continue
+            distance = abs(
+                (current["timestamp"] - fallback["timestamp"]).total_seconds()
+            )
+            if distance > CODEX_MESSAGE_MIRROR_WINDOW_SECS:
+                continue
+            if best_distance is None or distance < best_distance:
+                best_index = index
+                best_distance = distance
+        if best_index is not None:
+            matched_legacy.add(best_index)
+            mirror = legacy[best_index]
+            current["legacy_activity"] = {
+                "role": mirror["role"],
+                "timestamp": mirror["timestamp"],
+            }
+
+    combined = canonical + [
+        candidate
+        for index, candidate in enumerate(legacy)
+        if index not in matched_legacy
+    ]
+    return sorted(
+        combined,
+        key=lambda candidate: (candidate["timestamp"], candidate["line_number"]),
+    )
 
 
 def iter_session_roots(root_dir):
@@ -394,14 +1003,23 @@ def iter_session_roots(root_dir):
         yield root
 
 
+def logical_rollout_path(path):
+    path = os.path.realpath(path)
+    return path[:-4] if path.endswith(".jsonl.zst") else path
+
+
 def iter_session_files(root_dir):
-    seen = set()
+    candidates = {}
     for root in iter_session_roots(root_dir):
-        pattern = os.path.join(root, "**", "*.jsonl")
-        for path in glob.glob(pattern, recursive=True):
-            if os.path.isfile(path) and path not in seen:
-                seen.add(path)
-                yield path
+        for suffix in ("*.jsonl", "*.jsonl.zst"):
+            pattern = os.path.join(root, "**", suffix)
+            for path in sorted(glob.glob(pattern, recursive=True)):
+                if not os.path.isfile(path):
+                    continue
+                logical_path = logical_rollout_path(path)
+                if logical_path not in candidates or path.endswith(".jsonl"):
+                    candidates[logical_path] = path
+    yield from candidates.values()
 
 
 def count_patch_lines(arguments):
@@ -425,12 +1043,210 @@ def count_patch_lines(arguments):
     return lines_added, lines_removed, files_touched
 
 
+def _is_js_identifier_start(char):
+    return bool(char) and (char.isalpha() or char in "_$")
+
+
+def _is_js_identifier_part(char):
+    return bool(char) and (char.isalnum() or char in "_$")
+
+
+def _read_js_string_literal(source, start):
+    quote = source[start]
+    index = start + 1
+    value = []
+    dynamic_template = False
+    simple_escapes = {
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "v": "\v",
+        "0": "\0",
+    }
+
+    while index < len(source):
+        char = source[index]
+        if char == quote:
+            decoded = None if dynamic_template else "".join(value)
+            return decoded, index + 1
+
+        if quote == "`" and char == "$" and index + 1 < len(source):
+            if source[index + 1] == "{":
+                # Resolving template expressions would require executing or
+                # fully interpreting JavaScript. Keep the collector local and
+                # deterministic by treating dynamic templates as unsupported.
+                dynamic_template = True
+                index += 2
+                continue
+
+        if char != "\\":
+            if char in "\r\n" and quote != "`":
+                return None, index + 1
+            if not dynamic_template:
+                value.append(char)
+            index += 1
+            continue
+
+        index += 1
+        if index >= len(source):
+            return None, index
+
+        escaped = source[index]
+        if escaped in "\r\n":
+            if (
+                escaped == "\r"
+                and index + 1 < len(source)
+                and source[index + 1] == "\n"
+            ):
+                index += 1
+            index += 1
+            continue
+
+        if not dynamic_template:
+            if escaped in simple_escapes:
+                value.append(simple_escapes[escaped])
+            elif escaped == "x" and index + 2 < len(source):
+                digits = source[index + 1 : index + 3]
+                try:
+                    value.append(chr(int(digits, 16)))
+                    index += 2
+                except ValueError:
+                    value.append(escaped)
+            elif escaped == "u":
+                if index + 1 < len(source) and source[index + 1] == "{":
+                    close = source.find("}", index + 2)
+                    digits = source[index + 2 : close] if close != -1 else ""
+                    try:
+                        value.append(chr(int(digits, 16)))
+                        index = close
+                    except (ValueError, OverflowError):
+                        value.append(escaped)
+                elif index + 4 < len(source):
+                    digits = source[index + 1 : index + 5]
+                    try:
+                        value.append(chr(int(digits, 16)))
+                        index += 4
+                    except ValueError:
+                        value.append(escaped)
+                else:
+                    value.append(escaped)
+            else:
+                value.append(escaped)
+        index += 1
+
+    return None, len(source)
+
+
+def _tokenize_static_js(source):
+    tokens = []
+    index = 0
+
+    while index < len(source):
+        char = source[index]
+        if char.isspace():
+            index += 1
+            continue
+
+        if char == "/" and index + 1 < len(source):
+            next_char = source[index + 1]
+            if next_char == "/":
+                newline = source.find("\n", index + 2)
+                index = len(source) if newline == -1 else newline + 1
+                continue
+            if next_char == "*":
+                close = source.find("*/", index + 2)
+                index = len(source) if close == -1 else close + 2
+                continue
+
+        if char in "'\"`":
+            value, end = _read_js_string_literal(source, index)
+            tokens.append(("string", value))
+            index = max(end, index + 1)
+            continue
+
+        if _is_js_identifier_start(char):
+            end = index + 1
+            while end < len(source) and _is_js_identifier_part(source[end]):
+                end += 1
+            tokens.append(("identifier", source[index:end]))
+            index = end
+            continue
+
+        tokens.append(("punctuation", char))
+        index += 1
+
+    return tokens
+
+
+def extract_exec_patch_arguments(source):
+    """Return statically observable apply_patch arguments from an exec call.
+
+    Recent Codex rollouts wrap nested tools in a custom `exec` call. Its input
+    is JavaScript such as `const patch = "..."; tools.apply_patch(patch)`.
+    Parse only static string assignments/calls; never evaluate rollout code.
+    """
+    if (
+        not isinstance(source, str)
+        or "tools" not in source
+        or "apply_patch" not in source
+    ):
+        return []
+
+    tokens = _tokenize_static_js(source)
+    static_strings = {}
+    patch_arguments = []
+
+    for index, token in enumerate(tokens):
+        if (
+            token[0] == "identifier"
+            and index + 2 < len(tokens)
+            and tokens[index + 1] == ("punctuation", "=")
+        ):
+            assigned = tokens[index + 2]
+            if assigned[0] == "string" and assigned[1] is not None:
+                static_strings[token[1]] = assigned[1]
+            else:
+                static_strings.pop(token[1], None)
+
+        if index + 4 >= len(tokens):
+            continue
+        if not (
+            token == ("identifier", "tools")
+            and tokens[index + 1] == ("punctuation", ".")
+            and tokens[index + 2] == ("identifier", "apply_patch")
+            and tokens[index + 3] == ("punctuation", "(")
+        ):
+            continue
+
+        argument = tokens[index + 4]
+        if argument[0] == "string":
+            patch_text = argument[1]
+        elif argument[0] == "identifier":
+            patch_text = static_strings.get(argument[1])
+        else:
+            patch_text = None
+
+        if not patch_text:
+            continue
+        patch_start = patch_text.find("*** Begin Patch")
+        patch_end = patch_text.rfind("*** End Patch")
+        if patch_start == -1 or patch_end < patch_start:
+            continue
+        patch_end += len("*** End Patch")
+        patch_arguments.append(patch_text[patch_start:patch_end])
+
+    return patch_arguments
+
+
 def finalize_days(days, max_minutes, include_tombstones=False):
     results = {}
     for date_str, data in days.items():
         events = sorted(data["events"], key=lambda e: e[1])
         if not events:
-            if include_tombstones and data.get("tombstone"):
+            message_count = data["user_msgs"] + data["assistant_msgs"]
+            if message_count > 0 or (include_tombstones and data.get("tombstone")):
                 results[date_str] = {
                     "coding_time_mins": 0,
                     "ai_time_mins": 0,
@@ -445,8 +1261,8 @@ def finalize_days(days, max_minutes, include_tombstones=False):
                     "lines_changed": 0,
                     "lines_added": 0,
                     "lines_removed": 0,
-                    "messages": 0,
-                    "assistant_messages": 0,
+                    "messages": message_count,
+                    "assistant_messages": data["assistant_msgs"],
                     "projects": len(data["projects"]),
                     "tool_calls": 0,
                     "tool_breakdown": [],
@@ -454,6 +1270,7 @@ def finalize_days(days, max_minutes, include_tombstones=False):
                     "first_event_at": None,
                     "last_event_at": None,
                     "engaged_windows": [],
+                    **measurement_metadata(data),
                 }
             continue
 
@@ -489,12 +1306,13 @@ def finalize_days(days, max_minutes, include_tombstones=False):
             "first_event_at": events[0][1].isoformat(),
             "last_event_at": events[-1][1].isoformat(),
             "engaged_windows": windows_to_payload(windows),
+            **measurement_metadata(data),
         }
 
     return results
 
 
-def parse_session_events(session_file):
+def parse_session_events(session_file, snapshot=None):
     days = defaultdict(new_day)
     session_id = os.path.splitext(os.path.basename(session_file))[0]
     if session_id.endswith(".jsonl"):
@@ -502,9 +1320,43 @@ def parse_session_events(session_file):
 
     session_cwd = ""
     saw_session_meta = False
-    entries = load_session_entries(session_file)
+    entries = load_session_entries(session_file, snapshot)
+    primary_metadata = primary_session_metadata(entries)
+    session_id = primary_metadata.get("id") or session_id
     skip_before_line, token_baseline = detect_replay_prefix(entries)
+    lineage_plan = session_lineage_plan(entries, skip_before_line)
     prev_input_tokens, prev_output_tokens, prev_cached_input_tokens = token_baseline
+    v2_prev_total = token_baseline if any(token_baseline) else None
+
+    message_candidates = extract_message_candidates(
+        entries, session_id, skip_before_line
+    )
+    for message in message_candidates:
+        message_ts = message["timestamp"]
+        message_day = days[message_ts.astimezone().strftime("%Y-%m-%d")]
+        if message["role"] == "user":
+            message_day["user_msgs"] += 1
+        else:
+            message_day["assistant_msgs"] += 1
+        # Preserve the historical direct-event activity semantics independently
+        # from message identity. When a canonical item wins mirror deduplication,
+        # its matched legacy record still supplies the original activity event.
+        legacy_activity = message.get("legacy_activity")
+        if message["source"] == "legacy":
+            activity_role = message["role"]
+            activity_ts = message_ts
+        elif isinstance(legacy_activity, dict):
+            activity_role = legacy_activity["role"]
+            activity_ts = legacy_activity["timestamp"]
+        else:
+            activity_role = None
+            activity_ts = None
+        if activity_role and activity_ts:
+            event_type = (
+                "user_message" if activity_role == "user" else "assistant_message"
+            )
+            activity_day = days[activity_ts.astimezone().strftime("%Y-%m-%d")]
+            activity_day["events"].append((event_type, activity_ts))
 
     if skip_before_line == sys.maxsize and entries:
         _, first_entry, first_ts = entries[0]
@@ -517,6 +1369,35 @@ def parse_session_events(session_file):
             session_cwd = payload.get("cwd") or session_cwd
         if session_cwd:
             day["projects"].add(session_cwd)
+
+        # Preserve the existing V1 behavior (the replay file contributes no
+        # ranking counters) while making the V2 uncertainty observable. With
+        # no replay gap there is no defensible local-history boundary, so the
+        # cumulative counter deltas are unattributed and effective stays NULL.
+        unresolved_previous_total = None
+        for _, unresolved_entry, unresolved_ts in entries:
+            usage = token_usage_from_entry(unresolved_entry)
+            if usage is None:
+                continue
+            unresolved_day = days[
+                unresolved_ts.astimezone().strftime("%Y-%m-%d")
+            ]
+            unresolved_day["tombstone"] = True
+            unresolved_day["has_unresolved_lineage"] = True
+            _, unattributed, unresolved_previous_total, method, new_epoch = (
+                derive_unattributed_usage(
+                    usage,
+                    unresolved_previous_total,
+                    "two_meta_no_gap_unresolved",
+                )
+            )
+            unresolved_day["unattributed_input_tokens"] += unattributed[0]
+            unresolved_day["unattributed_output_tokens"] += unattributed[1]
+            unresolved_day["unattributed_cache_read_tokens"] += unattributed[2]
+            unresolved_day["accounting_methods"].add(method)
+            if unresolved_day["token_event_count"] == 0 or new_epoch:
+                unresolved_day["counter_epoch_count"] += 1
+            unresolved_day["token_event_count"] += 1
 
     for line_number, entry, ts in entries:
             if line_number < skip_before_line:
@@ -564,16 +1445,19 @@ def parse_session_events(session_file):
             if entry_type == "event_msg":
                 payload_type = payload.get("type")
                 if payload_type == "user_message":
-                    day["events"].append(("user_message", ts))
-                    day["user_msgs"] += 1
+                    # Message counting is handled by extract_message_candidates,
+                    # but preserve the legacy project-attribution side effect.
                     if session_cwd:
                         day["projects"].add(session_cwd)
-                elif payload_type == "agent_message":
-                    day["events"].append(("assistant_message", ts))
-                    day["assistant_msgs"] += 1
                 elif payload_type == "token_count":
-                    usage = token_usage_from_entry(entry) or (0, 0, 0)
-                    total_input, total_output, total_cached = usage
+                    usage = token_usage_from_entry(entry)
+                    if usage is None:
+                        # Codex emits token_count records with info:null while
+                        # usage is unavailable. They are activity signals, not
+                        # counter resets or zero-valued measurement epochs.
+                        day["events"].append(("token_count", ts))
+                        continue
+                    total_input, total_output, total_cached = usage["total"]
                     delta_input = max(0, total_input - prev_input_tokens)
                     delta_output = max(0, total_output - prev_output_tokens)
                     delta_cached = max(0, total_cached - prev_cached_input_tokens)
@@ -583,6 +1467,49 @@ def parse_session_events(session_file):
                     day["input_tokens"] += delta_input
                     day["output_tokens"] += delta_output
                     day["cache_read_tokens"] += delta_cached
+
+                    lineage_mode = lineage_plan["mode"]
+                    if lineage_mode == "ordinal_boundary":
+                        ordinal = rollout_ordinal(entry)
+                        if ordinal < lineage_plan["boundary"]:
+                            effective, unattributed, v2_prev_total, method, new_epoch = (
+                                derive_unattributed_usage(
+                                    usage, v2_prev_total, "inherited_history"
+                                )
+                            )
+                        else:
+                            effective, unattributed, v2_prev_total, method, new_epoch = (
+                                derive_v2_usage(usage, v2_prev_total)
+                            )
+                    elif lineage_mode == "unresolved_lineage":
+                        day["has_unresolved_lineage"] = True
+                        effective, unattributed, v2_prev_total, method, new_epoch = (
+                            derive_unattributed_usage(
+                                usage,
+                                v2_prev_total,
+                                lineage_plan.get("method", "unresolved_lineage"),
+                            )
+                        )
+                    else:
+                        effective, unattributed, v2_prev_total, method, new_epoch = (
+                            derive_v2_usage(usage, v2_prev_total)
+                        )
+                    if lineage_mode in (
+                        "ordinal_boundary",
+                        "legacy_gap_boundary",
+                        "referenced_history",
+                    ):
+                        day["accounting_methods"].add(lineage_mode)
+                    day["effective_input_tokens"] += effective[0]
+                    day["effective_output_tokens"] += effective[1]
+                    day["effective_cache_read_tokens"] += effective[2]
+                    day["unattributed_input_tokens"] += unattributed[0]
+                    day["unattributed_output_tokens"] += unattributed[1]
+                    day["unattributed_cache_read_tokens"] += unattributed[2]
+                    day["accounting_methods"].add(method)
+                    if day["token_event_count"] == 0 or new_epoch:
+                        day["counter_epoch_count"] += 1
+                    day["token_event_count"] += 1
                     day["events"].append(("token_count", ts))
                 continue
 
@@ -604,6 +1531,16 @@ def parse_session_events(session_file):
                     day["lines_added"] += lines_added
                     day["lines_removed"] += lines_removed
                     day["files_touched"].update(files_touched)
+                elif name == "exec":
+                    for patch_text in extract_exec_patch_arguments(
+                        payload.get("input") or ""
+                    ):
+                        lines_added, lines_removed, files_touched = count_patch_lines(
+                            patch_text
+                        )
+                        day["lines_added"] += lines_added
+                        day["lines_removed"] += lines_removed
+                        day["files_touched"].update(files_touched)
                 continue
 
             if payload_type != "function_call":
@@ -636,8 +1573,8 @@ def parse_session_events(session_file):
     return session_id, days
 
 
-def parse_session(session_file):
-    session_id, days = parse_session_events(session_file)
+def parse_session(session_file, snapshot=None):
+    session_id, days = parse_session_events(session_file, snapshot)
     return session_id, finalize_days(
         days,
         MAX_MINS_PER_SESSION,
@@ -649,23 +1586,35 @@ def summary_mode(session_dir, verbose=False):
     all_sessions = []
     merged_days = defaultdict(new_day)
     scanned = 0
+    report = scan_report()
+    seen = {}
 
     for session_file in iter_session_files(session_dir):
         scanned += 1
         try:
-            session_id, day_data = parse_session_events(session_file)
+            snapshot = {}
+            session_id, day_data = parse_session_events(session_file, snapshot)
+            if is_duplicate_snapshot(snapshot, seen):
+                report["duplicate_files"] += 1
+                continue
         except Exception as error:
+            record_scan_error(report, session_file)
             if verbose:
                 log_sync(f"failed to parse {session_file}: {error}")
             continue
 
         for date_str, data in day_data.items():
             events = sorted(data["events"], key=lambda e: e[1])
-            if not events:
+            message_count = data["user_msgs"] + data["assistant_msgs"]
+            if not events and message_count == 0:
                 continue
 
-            session_windows = build_engaged_windows(
-                events, CODEX_IDLE_GAP_SECS, SESSION_TAIL_SECS
+            session_windows = (
+                build_engaged_windows(
+                    events, CODEX_IDLE_GAP_SECS, SESSION_TAIL_SECS
+                )
+                if events
+                else []
             )
             session_active = int(sum(end - start for start, end in session_windows))
             session_coding_mins = clamp_minutes(session_active, MAX_MINS_PER_SESSION)
@@ -678,6 +1627,7 @@ def summary_mode(session_dir, verbose=False):
             session_entry = {
                 "date": date_str,
                 "session_id": f"codex:{session_id}",
+                "collector_version": __version__,
                 "coding_time_mins": session_coding_mins,
                 "ai_time_mins": session_ai_mins,
                 "tokens_used": data["input_tokens"] + data["output_tokens"],
@@ -691,15 +1641,16 @@ def summary_mode(session_dir, verbose=False):
                 "lines_changed": data["lines_added"] - data["lines_removed"],
                 "lines_added": data["lines_added"],
                 "lines_removed": data["lines_removed"],
-                "messages": data["user_msgs"] + data["assistant_msgs"],
+                "messages": message_count,
                 "assistant_messages": data["assistant_msgs"],
                 "projects": len(data["projects"]),
                 "tool_calls": data["tool_calls"],
                 "tool_breakdown": build_tool_breakdown(data["tool_counts"]),
                 "files_touched": len(data["files_touched"]),
-                "first_event_at": events[0][1].isoformat(),
-                "last_event_at": events[-1][1].isoformat(),
+                "first_event_at": events[0][1].isoformat() if events else None,
+                "last_event_at": events[-1][1].isoformat() if events else None,
                 "engaged_windows": windows_to_payload(session_windows),
+                **measurement_metadata(data),
             }
             all_sessions.append(session_entry)
 
@@ -709,6 +1660,21 @@ def summary_mode(session_dir, verbose=False):
             merged["output_tokens"] += data["output_tokens"]
             merged["cache_read_tokens"] += data["cache_read_tokens"]
             merged["cache_creation_tokens"] += data["cache_creation_tokens"]
+            merged["effective_input_tokens"] += data["effective_input_tokens"]
+            merged["effective_output_tokens"] += data["effective_output_tokens"]
+            merged["effective_cache_read_tokens"] += data["effective_cache_read_tokens"]
+            merged["unattributed_input_tokens"] += data["unattributed_input_tokens"]
+            merged["unattributed_output_tokens"] += data["unattributed_output_tokens"]
+            merged["unattributed_cache_read_tokens"] += data[
+                "unattributed_cache_read_tokens"
+            ]
+            merged["accounting_methods"].update(data["accounting_methods"])
+            merged["token_event_count"] += data["token_event_count"]
+            merged["counter_epoch_count"] += data["counter_epoch_count"]
+            merged["has_unresolved_lineage"] = (
+                merged["has_unresolved_lineage"]
+                or data["has_unresolved_lineage"]
+            )
             merged["user_msgs"] += data["user_msgs"]
             merged["assistant_msgs"] += data["assistant_msgs"]
             merged["lines_added"] += data["lines_added"]
@@ -755,7 +1721,11 @@ def summary_mode(session_dir, verbose=False):
         log_sync(
             f"summary complete: scanned={scanned} sessions={len(all_sessions)} days={len(daily)}"
         )
-    emit_json({"summary": totals, "sessions": all_sessions, "daily": daily})
+    warn_incomplete_scan(report)
+    emit_json({
+        "summary": totals, "sessions": all_sessions, "daily": daily,
+        "scan": {"complete": report["errors"] == 0, "files_scanned": scanned, **report},
+    })
 
 
 def policy_era_for_date(date_str):
@@ -781,6 +1751,8 @@ def build_diagnose_payload(session_dir, dates):
     target_dates = set(dates)
     scanned = 0
     matched_sessions = 0
+    report = scan_report()
+    seen = {}
     by_date = {
         date_str: {
             "date": date_str,
@@ -803,8 +1775,13 @@ def build_diagnose_payload(session_dir, dates):
     for session_file in iter_session_files(session_dir):
         scanned += 1
         try:
-            session_id, day_stats = parse_session(session_file)
+            snapshot = {}
+            session_id, day_stats = parse_session(session_file, snapshot)
+            if is_duplicate_snapshot(snapshot, seen):
+                report["duplicate_files"] += 1
+                continue
         except Exception as error:
+            record_scan_error(report, session_file)
             continue
 
         for date_str, stats in day_stats.items():
@@ -831,6 +1808,7 @@ def build_diagnose_payload(session_dir, dates):
             if non_cache < 0:
                 row["negative_non_cache"] = True
 
+    warn_incomplete_scan(report)
     return {
         "source": "codex",
         "collector_version": __version__,
@@ -842,6 +1820,7 @@ def build_diagnose_payload(session_dir, dates):
         },
         "files_scanned": scanned,
         "matched_sessions": matched_sessions,
+        "scan": {"complete": report["errors"] == 0, **report},
         "dates": [by_date[date_str] for date_str in sorted(by_date)],
     }
 
@@ -943,51 +1922,164 @@ def recover_token_from_claim(config_path, config):
     return config
 
 
+def post_cached_session(config, payload, send):
+    """Deduplicate acknowledged session/day payloads across hook and daemon.
+
+    Persist hashes and acknowledgment status, never tokens or session metrics. Holding the lock
+    through the request prevents two processes from sending the same snapshot.
+    Full rescans bypass the cache; failures and server debounce remain retryable.
+    """
+    source = payload.get("source", "claude_code")
+    cache_path = os.path.join(AGENTBOARD_DIR, f"upload-cache.{source}.{HOST_ID}.json")
+    os.makedirs(AGENTBOARD_DIR, exist_ok=True)
+    with open(cache_path + ".lock", "a", encoding="utf-8") as lock:
+        try:
+            import fcntl
+        except ImportError:
+            # Without cross-process locking, preserve uploads rather than risk
+            # losing cache updates. The existing file-signature cache still works.
+            return send(payload)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            with open(cache_path, encoding="utf-8") as f:
+                cached = json.load(f)
+            if not isinstance(cached, dict):
+                cached = {}
+        except (OSError, ValueError):
+            cached = {}
+
+        identity = [
+            config["api"], config["token"], payload.get("device_name", ""),
+            payload.get("platform", ""), payload["session_id"], payload["date"],
+        ]
+        key = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(json.dumps(
+            dict(payload, full_rescan=False), sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")).hexdigest()
+        previous = cached.get(key)
+        if (
+            not payload.get("full_rescan")
+            and isinstance(previous, dict)
+            and previous.get("digest") == digest
+        ):
+            return {
+                "ok": True, "skipped": "unchanged_payload",
+                "shadow_status": previous.get("shadow_status"),
+            }
+
+        response = send(payload)
+        # A successful HTTP status can mean that V1 was debounced, or that the
+        # V2 write is unsupported. Neither acknowledges the entire snapshot.
+        if (
+            not isinstance(response, dict)
+            or "checkin" not in response
+            or response.get("skipped")
+        ):
+            return response
+        if payload.get("measurement_version") and response.get("shadow_status") not in (
+            "accepted", "already_current", "rejected_older_revision"
+        ):
+            return response
+        cached[key] = {"digest": digest, "shadow_status": response.get("shadow_status")}
+        # Bound the optimization cache. Eviction only causes an extra upload.
+        while len(cached) > 10000:
+            del cached[next(iter(cached))]
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=AGENTBOARD_DIR,
+                prefix=".upload-cache-", delete=False,
+            ) as f:
+                temporary_path = f.name
+                json.dump(cached, f, sort_keys=True)
+            os.replace(temporary_path, cache_path)
+        except OSError as error:
+            log_sync(f"failed to save upload cache: {error}")
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+        return response
+
+
 def post_session(config, session_entry, full_rescan=False):
-    payload = json.dumps(
-        {
-            "token": config["token"],
-            "source": "codex",
-            "device_name": config.get("device_name", ""),
-            "platform": config.get("platform", ""),
-            "full_rescan": full_rescan,
-            "session_id": session_entry["session_id"],
-            "date": session_entry["date"],
-            "coding_time_mins": session_entry["coding_time_mins"],
-            "ai_time_mins": session_entry["ai_time_mins"],
-            "tokens_used": session_entry["tokens_used"],
-            "provider_total_tokens": session_entry.get("provider_total_tokens", 0),
-            "input_tokens": session_entry["input_tokens"],
-            "output_tokens": session_entry["output_tokens"],
-            "cache_read_tokens": session_entry.get("cache_read_tokens", 0),
-            "cache_creation_tokens": session_entry.get("cache_creation_tokens", 0),
-            "thoughts_tokens": session_entry.get("thoughts_tokens", 0),
-            "tool_tokens": session_entry.get("tool_tokens", 0),
-            "lines_changed": session_entry["lines_changed"],
-            "lines_added": session_entry["lines_added"],
-            "lines_removed": session_entry["lines_removed"],
-            "sessions": 1,
-            "messages": session_entry["messages"],
-            "assistant_messages": session_entry["assistant_messages"],
-            "projects": session_entry["projects"],
-            "tool_calls": session_entry["tool_calls"],
-            "tool_breakdown": session_entry.get("tool_breakdown", []),
-            "files_touched": session_entry["files_touched"],
-            "first_event_at": session_entry["first_event_at"],
-            "last_event_at": session_entry["last_event_at"],
-            "engaged_windows": session_entry["engaged_windows"],
-            "collector_version": __version__,
-        }
+    payload = {
+        "token": config["token"],
+        "source": "codex",
+        "device_name": config.get("device_name", ""),
+        "platform": config.get("platform", ""),
+        "full_rescan": full_rescan,
+        "session_id": session_entry["session_id"],
+        "date": session_entry["date"],
+        "coding_time_mins": session_entry["coding_time_mins"],
+        "ai_time_mins": session_entry["ai_time_mins"],
+        "tokens_used": session_entry["tokens_used"],
+        "provider_total_tokens": session_entry.get("provider_total_tokens", 0),
+        "input_tokens": session_entry["input_tokens"],
+        "output_tokens": session_entry["output_tokens"],
+        "cache_read_tokens": session_entry.get("cache_read_tokens", 0),
+        "cache_creation_tokens": session_entry.get("cache_creation_tokens", 0),
+        "thoughts_tokens": session_entry.get("thoughts_tokens", 0),
+        "tool_tokens": session_entry.get("tool_tokens", 0),
+        "lines_changed": session_entry["lines_changed"],
+        "lines_added": session_entry["lines_added"],
+        "lines_removed": session_entry["lines_removed"],
+        "sessions": 1,
+        "messages": session_entry["messages"],
+        "assistant_messages": session_entry["assistant_messages"],
+        "projects": session_entry["projects"],
+        "tool_calls": session_entry["tool_calls"],
+        "tool_breakdown": session_entry.get("tool_breakdown", []),
+        "files_touched": session_entry["files_touched"],
+        "first_event_at": session_entry["first_event_at"],
+        "last_event_at": session_entry["last_event_at"],
+        "engaged_windows": session_entry["engaged_windows"],
+        "collector_version": __version__,
+        "measurement_version": session_entry.get("measurement_version"),
+        "measurement_revision": session_entry.get("measurement_revision"),
+        "measurement_status": session_entry.get("measurement_status"),
+        "measurement_digest": session_entry.get("measurement_digest"),
+        "accounting_method": session_entry.get("accounting_method"),
+        "effective_provider_total_tokens": session_entry.get(
+            "effective_provider_total_tokens", 0
+        ),
+        "effective_input_tokens": session_entry.get("effective_input_tokens", 0),
+        "effective_output_tokens": session_entry.get("effective_output_tokens", 0),
+        "effective_cache_read_tokens": session_entry.get(
+            "effective_cache_read_tokens", 0
+        ),
+        "effective_ai_time_mins": session_entry.get("effective_ai_time_mins"),
+        "unattributed_tokens": session_entry.get("unattributed_tokens", 0),
+        "unattributed_input_tokens": session_entry.get(
+            "unattributed_input_tokens", 0
+        ),
+        "unattributed_output_tokens": session_entry.get(
+            "unattributed_output_tokens", 0
+        ),
+        "unattributed_cache_read_tokens": session_entry.get(
+            "unattributed_cache_read_tokens", 0
+        ),
+        "token_event_count": session_entry.get("token_event_count", 0),
+        "counter_epoch_count": session_entry.get("counter_epoch_count", 0),
+    }
+    return post_cached_session(
+        config, payload, lambda value: post_checkin(config["api"], value)
     )
 
+
+def post_checkin(api, payload):
     req = urllib.request.Request(
-        config["api"],
-        data=payload.encode("utf-8"),
+        api,
+        data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "User-Agent": "AgentBoard-CLI/1.0"},
         method="POST",
     )
     try:
-        urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT)
+        response = urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT)
+        body = response.read().decode("utf-8", errors="replace")
+        if not body:
+            return {}
+        parsed = json.loads(body)
+        return parsed if isinstance(parsed, dict) else {}
     except urllib.error.HTTPError as error:
         body = ""
         try:
@@ -1098,33 +2190,70 @@ def sync_mode(session_dir, verbose=False):
         }
 
     state_path, state, state_invalidated = load_sync_state()
-    full_rescan_mode = bool(state_invalidated)
+    # A collector-version change must scan every file to populate V2 shadow
+    # measurements, but it must not replace V1 ranking counters before the
+    # shadow rollout is explicitly approved.
+    full_rescan_mode = False
+    if state_invalidated and verbose:
+        log_sync("sync state invalidated; running a shadow-only full scan")
     next_state = {}
     scanned = 0
     skipped = 0
     synced = 0
     errors = 0
+    report = scan_report()
+    seen = {}
+    acknowledged = {
+        (value["identity"], value["digest"])
+        for value in state.values() if is_snapshot_state(value)
+    } if not state_invalidated else set()
 
     for session_file in iter_session_files(resolved_session_dir):
         scanned += 1
         try:
             signature = file_signature(session_file)
         except OSError as error:
+            errors += 1
+            record_scan_error(report, session_file)
             if verbose:
                 log_sync(f"failed to stat {session_file}: {error}")
             continue
 
-        if not state_invalidated and state.get(session_file) == signature:
-            next_state[session_file] = signature
+        saved = state.get(session_file)
+        if isinstance(saved, dict) and not is_snapshot_state(saved):
+            saved = None
+        saved_signature = saved.get("signature") if isinstance(saved, dict) else saved
+        if not state_invalidated and saved_signature == signature:
+            if isinstance(saved, dict):
+                try:
+                    is_duplicate_snapshot(saved, seen)
+                except RuntimeError as error:
+                    log_sync_error(f"failed to sync {session_file}", error)
+                    errors += 1
+                    record_scan_error(report, session_file)
+                    continue
+            next_state[session_file] = saved
             skipped += 1
             continue
 
+        shadow_settled = True
         try:
-            session_id, day_stats = parse_session(session_file)
+            snapshot = {"signature": signature}
+            session_id, day_stats = parse_session(session_file, snapshot)
+            is_duplicate = is_duplicate_snapshot(snapshot, seen)
+            if (snapshot["identity"], snapshot["digest"]) in acknowledged:
+                next_state[session_file] = snapshot
+                skipped += 1
+                report["duplicate_files"] += 1
+                continue
+            if is_duplicate:
+                # An earlier copy did not receive a settled server response.
+                # Keep both copies retryable instead of acknowledging its data.
+                continue
             for date_str, stats in day_stats.items():
                 if verbose:
                     log_sync(
-                        "posting "
+                        "checking upload "
                         f"{session_file} date={date_str} "
                         f"coding={stats.get('coding_time_mins', 0)} "
                         f"messages={stats.get('messages', 0)} "
@@ -1135,7 +2264,7 @@ def sync_mode(session_dir, verbose=False):
                         f"last={stats.get('last_event_at')} "
                         f"windows={len(stats.get('engaged_windows', []) or [])}"
                     )
-                post_session(
+                response = post_session(
                     config,
                     {
                         "session_id": f"codex:{session_id}",
@@ -1144,12 +2273,37 @@ def sync_mode(session_dir, verbose=False):
                     },
                     full_rescan=full_rescan_mode,
                 )
-                synced += 1
+                shadow_status = (
+                    response.get("shadow_status")
+                    if isinstance(response, dict)
+                    else None
+                )
+                if isinstance(response, dict) and response.get("skipped") == "session_upload_debounce":
+                    shadow_settled = False
+                if stats.get("measurement_version") and (
+                    shadow_status not in SHADOW_SETTLED_STATUSES
+                ):
+                    shadow_settled = False
+                    if verbose:
+                        log_sync(
+                            "shadow measurement was not committed; "
+                            f"will retry file status={shadow_status or 'missing'}"
+                        )
+                elif shadow_status == "rejected_older_revision" and verbose:
+                    log_sync(
+                        "shadow measurement skipped because the server already "
+                        "has a newer revision"
+                    )
+                if not isinstance(response, dict) or response.get("skipped") != "unchanged_payload":
+                    synced += 1
         except Exception as error:
             log_sync_error(f"failed to sync {session_file}", error)
             errors += 1
+            record_scan_error(report, session_file)
             continue
-        next_state[session_file] = signature
+        if shadow_settled:
+            next_state[session_file] = snapshot
+            acknowledged.add((snapshot["identity"], snapshot["digest"]))
 
     try:
         save_sync_state(state_path, next_state)
@@ -1172,6 +2326,7 @@ def sync_mode(session_dir, verbose=False):
         )
     if errors == 0:
         mark_last_success()
+    warn_incomplete_scan(report)
 
     status = "success"
     message = "Sync complete"
@@ -1193,6 +2348,9 @@ def sync_mode(session_dir, verbose=False):
         "skipped": skipped,
         "synced": synced,
         "errors": errors,
+        "scan_complete": errors == 0,
+        "compressed_files_failed": report["compressed_files_failed"],
+        "duplicate_files": report["duplicate_files"],
     }
 
 
