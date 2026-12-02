@@ -113,3 +113,7 @@ python3 collectors/collect.py --summary
 ```
 
 If you find any discrepancy between this document and the code, please report it — see [SECURITY.md](./SECURITY.md). We treat privacy documentation drift as a bug of the highest severity.
+
+### Reasoning-token coverage
+
+Codex uploads a numeric reasoning-token subtotal from structured usage counters, plus fixed coverage/version labels, a token-event count and the matching output subtotal. Claude Code/Cowork upload null with an explicit `not_reported` label because the supported transcript usage records have no separate structured count. No reasoning text, prompts or extra tool arguments are uploaded for this measurement. See the [field reference](./docs/data-fields.md#explicit-reasoning-coverage-codex-claude-code-and-cowork).

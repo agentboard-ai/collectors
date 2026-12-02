@@ -22,8 +22,7 @@ except Exception as error:  # pragma: no cover - only hit on broken installs
     sys.exit(0)
 
 
-__version__ = "2026-12-02:cowork.3"
-# Retiring metadata does not require replaying already acknowledged statistics.
+__version__ = "2026-12-02:cowork.reasoning.1"
 COWORK_SYNC_STATE_VERSION = "1.3.4-cowork.2"
 
 AGENTBOARD_DIR = os.path.expanduser("~/.agentboard")
@@ -274,6 +273,11 @@ def post_session(config, session_id, date_str, stats, full_rescan=False):
         "cache_read_tokens": stats["cache_read_tokens"],
         "cache_creation_tokens": stats["cache_creation_tokens"],
         "thoughts_tokens": 0,
+        "reasoning_version": "claude-reasoning.1",
+        "reasoning_tokens": None,
+        "reasoning_status": "not_reported",
+        "reasoning_event_count": 0,
+        "reasoning_output_tokens": None,
         "tool_tokens": 0,
         "lines_changed": stats["lines_changed"],
         "lines_added": stats["lines_added"],
@@ -312,6 +316,11 @@ def build_stats_from_day(data, max_minutes):
     )
 
     return {
+        "reasoning_version": "claude-reasoning.1",
+        "reasoning_tokens": None,
+        "reasoning_status": "not_reported",
+        "reasoning_event_count": 0,
+        "reasoning_output_tokens": None,
         "coding_time_mins": coding_time_mins,
         "ai_time_mins": ai_time_mins,
         "tokens_used": data.get("input_tokens", 0) + output_tokens,

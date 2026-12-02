@@ -95,3 +95,15 @@ Kimi is intentionally upload/update only and never sends inventory payloads. Ser
 ## What You Will Not Find Here
 
 No prompt text, no response text, no code, no diffs, no file contents, no file/project names or paths, no terminal output, no environment variable values, no emails, no usernames, no raw machine identifiers. Parsing happens in memory on your machine and only the aggregates above are transmitted.
+
+### Explicit reasoning coverage (Codex, Claude Code and Cowork)
+
+| Field | Type | Description |
+|---|---|---|
+| `reasoning_tokens` | integer or null | Known attributed reasoning count; already inside output. Null is unknown/unreported, not zero. |
+| `reasoning_status` | string | `reported`, `partial`, or `not_reported`; server-only legacy rows use `unknown_legacy`. |
+| `reasoning_version` | string | `codex-reasoning.1` or `claude-reasoning.1`. |
+| `reasoning_event_count` | integer | Codex token-event scope used for stale-snapshot detection; zero for Claude. |
+| `reasoning_output_tokens` | integer or null | Output in the same attributed scope; null for Claude. |
+
+These fields accompany session check-ins and summary imports. They contain numeric statistics and fixed policy labels, never reasoning text. Codex also mirrors its known count into the legacy `thoughts_tokens` field. See [Token Accounting](./token-accounting.md#reasoning-coverage-codex--claude) for partial coverage and historical migration semantics.
