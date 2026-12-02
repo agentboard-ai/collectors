@@ -12,6 +12,7 @@ Called by hook.sh with arguments:
   3. cwd (optional — project directory)
 """
 
+import ast
 import glob
 import hashlib
 import json
@@ -20,8 +21,8 @@ import platform as platform_module
 import re
 import socket
 import ssl
-import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -35,9 +36,9 @@ CLAUDE_IDLE_GAP_SECS = 10 * 60
 SESSION_TAIL_SECS = 2 * 60
 SYNC_INTERVAL_SECS = 180
 INVENTORY_CACHE_TTL_SECS = 300
-AGENTBOARD_SCRIPT_RELEASE = "2026-05-14"
+AGENTBOARD_SCRIPT_RELEASE = "2026-12-02:reasoning.1"
 __version__ = AGENTBOARD_SCRIPT_RELEASE
-REPARSE_ON_UPGRADE_RELEASES = {"2026-05-14"}
+REPARSE_ON_UPGRADE_RELEASES = {"2026-05-14", "2026-08-31"}
 COMMON_CA_BUNDLE_PATHS = (
     "/etc/ssl/cert.pem",
     "/private/etc/ssl/cert.pem",
@@ -132,7 +133,6 @@ LOG_DIR = os.path.join(AGENTBOARD_DIR, "logs")
 SYNC_LOG_PATH = os.path.join(LOG_DIR, "claude-sync.log")
 LAST_SUCCESS_PATH = os.path.join(LOG_DIR, "claude-last-success.txt")
 SYNC_LOCK_PATH = os.path.join(AGENTBOARD_DIR, f"claude-sync.{HOST_ID}.lock")
-INVENTORY_CACHE_PATH = os.path.join(AGENTBOARD_DIR, "inventory-cache-claude.json")
 MAX_LOG_BYTES = 10 * 1024 * 1024
 
 
@@ -267,455 +267,6 @@ def build_tool_breakdown(tool_counts, top_n=4):
     ]
 
 
-def build_skill_breakdown(skill_counts, skill_last_used):
-    total_calls = sum(skill_counts.values())
-    if total_calls <= 0:
-        return []
-
-    ordered = sorted(
-        skill_counts.items(),
-        key=lambda item: (-item[1], item[0].lower()),
-    )
-    return [
-        {
-            "skill_key": name,
-            "skill_name": name,
-            "source": "claude_code",
-            "count": count,
-            "last_used": skill_last_used.get(name).isoformat()
-            if skill_last_used.get(name)
-            else None,
-        }
-        for name, count in ordered
-    ]
-
-
-def normalize_inventory_name(rel_path):
-    normalized = rel_path.replace(os.sep, "/").strip("/")
-    if normalized.lower().endswith(".md"):
-        normalized = normalized[:-3]
-    return normalized
-
-
-def read_text_file(path):
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            return handle.read()
-    except Exception:
-        return ""
-
-
-def compact_text(value):
-    if not value:
-        return None
-    collapsed = " ".join(value.strip().split())
-    return collapsed or None
-
-
-def parse_skill_metadata(path):
-    text = read_text_file(path)
-    if not text:
-        return {}
-
-    metadata = {}
-    lines = text.splitlines()
-    body_lines = lines
-
-    if len(lines) >= 3 and lines[0].strip() == "---":
-        frontmatter = {}
-        for index in range(1, len(lines)):
-            line = lines[index].strip()
-            if line == "---":
-                body_lines = lines[index + 1 :]
-                break
-            if ":" not in line:
-                continue
-            key, value = line.split(":", 1)
-            frontmatter[key.strip().lower()] = value.strip().strip('"').strip("'")
-        metadata.update(frontmatter)
-
-    heading = None
-    name = metadata.get("name")
-    description = metadata.get("description")
-    author = metadata.get("author")
-    version = metadata.get("version")
-    origin_repo = (
-        metadata.get("origin_repo")
-        or metadata.get("repo")
-        or metadata.get("repository")
-        or metadata.get("source_repo")
-    )
-
-    body_paragraph = []
-    for raw_line in body_lines:
-        line = raw_line.strip()
-        if not line:
-            if body_paragraph:
-                break
-            continue
-        if line.startswith("#") and not heading:
-            candidate_heading = compact_text(line.lstrip("#").strip())
-            if candidate_heading and candidate_heading.lower() not in (
-                "preamble (run first)",
-                "preamble",
-            ):
-                heading = candidate_heading
-            continue
-        if not description and ":" in line:
-            key, value = line.split(":", 1)
-            normalized_key = key.strip().lower()
-            normalized_value = compact_text(value)
-            if normalized_key in ("author", "owner") and not author:
-                author = normalized_value
-                continue
-            if normalized_key in ("version", "ver") and not version:
-                version = normalized_value
-                continue
-            if normalized_key in ("repo", "repository", "origin_repo", "source_repo") and not origin_repo:
-                origin_repo = normalized_value
-                continue
-        if line.startswith(">") or line.startswith("- ") or line.startswith("* "):
-            continue
-        if not description:
-            body_paragraph.append(line)
-
-    if not description and body_paragraph:
-        description = compact_text(" ".join(body_paragraph))
-
-    if heading:
-        metadata["heading"] = heading
-    if name:
-        metadata["name"] = name
-    if description:
-        metadata["description"] = description
-    if author:
-        metadata["author"] = author
-    if version:
-        metadata["version"] = version
-    if origin_repo:
-        metadata["origin_repo"] = origin_repo
-    return metadata
-
-
-def normalize_github_repo(value):
-    if not value:
-        return None
-    candidate = compact_text(str(value))
-    if not candidate:
-        return None
-
-    patterns = [
-        r"github\.com[:/](?P<owner>[\w.-]+)/(?P<repo>[\w.-]+?)(?:\.git)?$",
-        r"^(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)$",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, candidate)
-        if match:
-            owner = match.group("owner")
-            repo = match.group("repo")
-            return f"{owner}/{repo}"
-    return None
-
-
-def extract_github_repo_from_text(value):
-    if not value:
-        return None
-
-    matches = re.findall(
-        r"github\.com[:/](?P<owner>[\w.-]+)/(?P<repo>[\w.-]+?)(?:\.git)?(?:[/?#\s]|$)",
-        str(value),
-        flags=re.IGNORECASE,
-    )
-    for owner, repo in matches:
-        normalized = normalize_github_repo(f"{owner}/{repo}")
-        if normalized:
-            return normalized
-    return None
-
-
-def infer_origin_repo_from_git(path):
-    candidates = []
-    base_path = os.path.abspath(path)
-    real_path = os.path.realpath(path)
-    for candidate in (base_path, real_path):
-        if candidate not in candidates:
-            candidates.append(candidate)
-
-    for candidate in candidates:
-        base_dir = os.path.dirname(candidate)
-        try:
-            top_level = subprocess.check_output(
-                ["git", "-C", base_dir, "rev-parse", "--show-toplevel"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            ).strip()
-        except Exception:
-            continue
-
-        if not top_level:
-            continue
-
-        try:
-            remote_url = subprocess.check_output(
-                ["git", "-C", top_level, "config", "--get", "remote.origin.url"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            ).strip()
-        except Exception:
-            continue
-
-        normalized = normalize_github_repo(remote_url)
-        if normalized:
-            return normalized
-    return None
-
-
-def infer_origin_repo_from_skill_file(path):
-    inferred_origin_repo = infer_origin_repo_from_git(path)
-    if inferred_origin_repo:
-        return inferred_origin_repo
-
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            return extract_github_repo_from_text(handle.read())
-    except Exception:
-        return None
-
-
-def load_inventory_cache():
-    try:
-        with open(INVENTORY_CACHE_PATH, "r", encoding="utf-8") as handle:
-            cached = json.load(handle)
-            if not isinstance(cached, dict):
-                return {}
-            entries = cached.get("entries")
-            uploads = cached.get("uploads")
-            return {
-                "entries": entries if isinstance(entries, dict) else {},
-                "uploads": uploads if isinstance(uploads, dict) else {},
-            }
-    except Exception:
-        return {"entries": {}, "uploads": {}}
-
-
-def save_inventory_cache(cache):
-    try:
-        os.makedirs(AGENTBOARD_DIR, exist_ok=True)
-        now = time.time()
-        entry_cache = {
-            key: value
-            for key, value in cache.get("entries", {}).items()
-            if isinstance(value, dict)
-            and isinstance(value.get("fetched_at"), (int, float))
-            and now - float(value["fetched_at"]) < INVENTORY_CACHE_TTL_SECS
-        }
-        upload_cache = {
-            key: value
-            for key, value in cache.get("uploads", {}).items()
-            if isinstance(value, dict)
-            and isinstance(value.get("updated_at"), (int, float))
-            and now - float(value["updated_at"]) < 7 * 24 * 60 * 60
-        }
-        with open(INVENTORY_CACHE_PATH, "w", encoding="utf-8") as handle:
-            json.dump(
-                {"entries": entry_cache, "uploads": upload_cache},
-                handle,
-                indent=2,
-                sort_keys=True,
-            )
-    except Exception:
-        pass
-
-
-def scan_skill_manifests_uncached(base_dir, scope, source):
-    if not base_dir or not os.path.isdir(base_dir):
-        return []
-
-    discovered = []
-    for root, dirnames, filenames in os.walk(base_dir):
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if d not in (".git", "node_modules", "__pycache__") and not d.startswith(".")
-        ]
-        if "SKILL.md" not in filenames:
-            continue
-
-        rel_dir = os.path.relpath(root, base_dir)
-        skill_name = rel_dir.replace(os.sep, "/").strip("/")
-        if not skill_name or skill_name == ".":
-            skill_name = os.path.basename(os.path.normpath(base_dir))
-
-        skill_file = os.path.join(root, "SKILL.md")
-        metadata = parse_skill_metadata(skill_file)
-        inferred_origin_repo = infer_origin_repo_from_skill_file(skill_file)
-        origin_repo = normalize_github_repo(
-            metadata.get("origin_repo") or inferred_origin_repo
-        )
-        discovered.append(
-            {
-                "source": source,
-                "scope": scope,
-                "skill_key": f"{source}:{scope}:{skill_name}",
-                "skill_name": metadata.get("name") or metadata.get("heading") or skill_name,
-                "description": metadata.get("description"),
-                "author": metadata.get("author"),
-                "version": metadata.get("version"),
-                "origin_repo": origin_repo,
-                "local_path": os.path.relpath(skill_file, base_dir).replace(os.sep, "/"),
-                "fingerprint": file_signature(skill_file),
-            }
-        )
-    return discovered
-
-
-def scan_skill_manifests(base_dir, scope, source, cache):
-    normalized_dir = os.path.abspath(os.path.expanduser(base_dir))
-    cache_key = f"{source}:{scope}:{normalized_dir}"
-    now = time.time()
-    cached = cache.get("entries", {}).get(cache_key)
-    if (
-        isinstance(cached, dict)
-        and isinstance(cached.get("fetched_at"), (int, float))
-        and now - float(cached["fetched_at"]) < INVENTORY_CACHE_TTL_SECS
-        and isinstance(cached.get("entries"), list)
-    ):
-        return cached["entries"]
-
-    entries = scan_skill_manifests_uncached(normalized_dir, scope, source)
-    cache.setdefault("entries", {})[cache_key] = {"fetched_at": now, "entries": entries}
-    return entries
-
-
-def build_inventory_fingerprint(entries):
-    payload = json.dumps(
-        [
-            {
-                "source": entry.get("source"),
-                "scope": entry.get("scope"),
-                "skill_key": entry.get("skill_key"),
-                "skill_name": entry.get("skill_name"),
-                "description": entry.get("description"),
-                "author": entry.get("author"),
-                "version": entry.get("version"),
-                "origin_repo": entry.get("origin_repo"),
-                "local_path": entry.get("local_path"),
-                "fingerprint": entry.get("fingerprint"),
-            }
-            for entry in sorted(
-                entries,
-                key=lambda item: (
-                    item.get("source", ""),
-                    item.get("scope", ""),
-                    item.get("skill_key", ""),
-                ),
-            )
-        ],
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def get_inventory_upload_payload(entries, project_roots=None):
-    cache = load_inventory_cache()
-    normalized_roots = [
-        os.path.abspath(os.path.expanduser(root))
-        for root in (project_roots or [])
-        if isinstance(root, str) and root
-    ]
-    upload_key = "|".join(sorted(normalized_roots)) or "__global__"
-    fingerprint = build_inventory_fingerprint(entries)
-    previous = cache.get("uploads", {}).get(upload_key)
-    if (
-        isinstance(previous, dict)
-        and previous.get("fingerprint") == fingerprint
-        and previous.get("collector_version") == __version__
-    ):
-        return None
-    cache.setdefault("uploads", {})[upload_key] = {
-        "fingerprint": fingerprint,
-        "collector_version": __version__,
-        "updated_at": time.time(),
-    }
-    save_inventory_cache(cache)
-    return entries
-
-
-def build_installed_skill_snapshots(entries):
-    grouped = {}
-    for entry in entries or []:
-        source = entry.get("source")
-        scope = entry.get("scope")
-        skill_key = entry.get("skill_key")
-        if not isinstance(source, str) or not source:
-            continue
-        if scope not in ("user", "project"):
-            continue
-        if not isinstance(skill_key, str) or not skill_key:
-            continue
-        grouped.setdefault((source, scope), set()).add(skill_key)
-
-    snapshots = []
-    for (source, scope), skill_keys in sorted(grouped.items()):
-        snapshots.append(
-            {
-                "source": source,
-                "scope": scope,
-                "skill_keys": sorted(skill_keys),
-            }
-        )
-    return snapshots
-
-
-def collect_installed_skills(project_roots=None):
-    cache = load_inventory_cache()
-    entries = []
-    home_dir = os.path.expanduser("~")
-    entries.extend(
-        scan_skill_manifests(
-            os.path.expanduser("~/.claude/skills"), "user", "claude_code", cache
-        )
-    )
-    entries.extend(
-        scan_skill_manifests(os.path.expanduser("~/.codex/skills"), "user", "codex", cache)
-    )
-
-    if project_roots is None:
-        project_roots = []
-    elif isinstance(project_roots, str):
-        project_roots = [project_roots]
-
-    for project_root in project_roots:
-        if not project_root or not os.path.isdir(project_root):
-            continue
-        if os.path.abspath(project_root) == os.path.abspath(home_dir):
-            continue
-        entries.extend(
-            scan_skill_manifests(
-                os.path.join(project_root, ".claude", "skills"),
-                "project",
-                "claude_code",
-                cache,
-            )
-        )
-        entries.extend(
-            scan_skill_manifests(
-                os.path.join(project_root, ".codex", "skills"),
-                "project",
-                "codex",
-                cache,
-            )
-        )
-
-    deduped = {}
-    for entry in entries:
-        deduped[(entry["source"], entry["skill_key"])] = entry
-
-    save_inventory_cache(cache)
-    return list(deduped.values())
-
-
 def make_day_bucket():
     return {
         "events": [],
@@ -730,10 +281,283 @@ def make_day_bucket():
         "projects": set(),
         "tool_calls": 0,
         "tool_counts": defaultdict(int),
-        "skill_counts": defaultdict(int),
-        "skill_last_used": {},
         "files_touched": set(),
     }
+
+
+SHELL_HEREDOC_START_RE = re.compile(
+    r"(?m)^(?P<command_line>.*?<<(?P<strip_tabs>-?)[ \t]*"
+    r"(?P<quote>['\"]?)(?P<delimiter>[A-Za-z_][A-Za-z0-9_]*)"
+    r"(?P=quote)[^\r\n]*)\r?$"
+)
+SHELL_CAT_COMMAND_RE = re.compile(r"(?:^|[;&|]\s*)cat(?:\s|$)", re.IGNORECASE)
+SHELL_PYTHON_COMMAND_RE = re.compile(
+    r"(?:^|[;&|]\s*)python(?:3(?:\.\d+)?)?(?:\s|$)", re.IGNORECASE
+)
+SHELL_PIPE_RE = re.compile(r"(?<!\|)\|(?!\|)")
+SHELL_OUTPUT_REDIRECT_RE = re.compile(
+    r"(?:^|[ \t])(?P<operator>>>?)(?![>&])[ \t]*"
+    r"(?P<target>\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s;&|<>]+)"
+)
+
+
+def count_text_lines(value):
+    return len(value.splitlines()) if isinstance(value, str) and value else 0
+
+
+def iter_shell_heredocs(command):
+    """Yield shell heredoc command lines and bodies without executing the command."""
+    if not isinstance(command, str) or not command:
+        return
+
+    cursor = 0
+    while True:
+        start_match = SHELL_HEREDOC_START_RE.search(command, cursor)
+        if not start_match:
+            return
+
+        body_start = start_match.end()
+        if command.startswith("\r\n", body_start):
+            body_start += 2
+        elif command.startswith("\n", body_start):
+            body_start += 1
+        else:
+            cursor = start_match.end()
+            continue
+
+        delimiter = start_match.group("delimiter")
+        delimiter_prefix = r"\t*" if start_match.group("strip_tabs") else ""
+        end_match = re.search(
+            rf"(?m)^{delimiter_prefix}{re.escape(delimiter)}[ \t]*\r?$",
+            command[body_start:],
+        )
+        if not end_match:
+            cursor = body_start
+            continue
+
+        body_end = body_start + end_match.start()
+        yield start_match.group("command_line"), command[body_start:body_end]
+        cursor = body_start + end_match.end()
+
+
+def extract_shell_output_target(command_line):
+    """Return a static shell redirection target, or an empty string if unknown."""
+    if not isinstance(command_line, str):
+        return ""
+
+    for match in SHELL_OUTPUT_REDIRECT_RE.finditer(command_line):
+        target = match.group("target").strip()
+        if len(target) >= 2 and target[0] == target[-1] and target[0] in {'"', "'"}:
+            target = target[1:-1]
+        if (
+            target
+            and target not in {"-", "/dev/null"}
+            and "$" not in target
+            and "`" not in target
+        ):
+            return target
+    return ""
+
+
+def is_literal_shell_heredoc(command_line):
+    match = SHELL_HEREDOC_START_RE.search(command_line or "")
+    return bool(match and match.group("quote"))
+
+
+def resolve_static_python_string(node, constants, seen=None):
+    """Resolve only inert Python string expressions; never evaluate code."""
+    seen = set(seen or ())
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in seen:
+            return None
+        seen.add(node.id)
+        return constants.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = resolve_static_python_string(node.left, constants, seen)
+        right = resolve_static_python_string(node.right, constants, seen)
+        if left is not None and right is not None:
+            return left + right
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for value in node.values:
+            if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
+                return None
+            parts.append(value.value)
+        return "".join(parts)
+    return None
+
+
+def collect_static_python_strings(tree):
+    assignments = defaultdict(list)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments[target.id].append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            assignments[node.target.id].append(node.value)
+
+    constants = {}
+    unresolved = {
+        name: values[0] for name, values in assignments.items() if len(values) == 1
+    }
+    for _ in range(len(unresolved) + 1):
+        progressed = False
+        for name, value in list(unresolved.items()):
+            resolved = resolve_static_python_string(value, constants, {name})
+            if resolved is None:
+                continue
+            constants[name] = resolved
+            del unresolved[name]
+            progressed = True
+        if not progressed:
+            break
+    return constants
+
+
+def is_python_open_call(node):
+    return (
+        isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == "open")
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "open"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "io"
+            )
+        )
+    )
+
+
+def collect_python_file_handles(tree):
+    """Return names statically bound to the built-in open() result."""
+    handles = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if is_python_open_call(value):
+                handles.update(
+                    target.id for target in targets if isinstance(target, ast.Name)
+                )
+        elif isinstance(node, ast.With):
+            for item in node.items:
+                if is_python_open_call(item.context_expr) and isinstance(
+                    item.optional_vars, ast.Name
+                ):
+                    handles.add(item.optional_vars.id)
+    return handles
+
+
+def is_python_file_write_call(call, file_handles):
+    """Recognize only common writes whose receiver is statically file-backed."""
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+        return False
+    if call.func.attr in {"write_text", "write_bytes"}:
+        return True
+    if call.func.attr not in {"write", "writelines"}:
+        return False
+
+    receiver = call.func.value
+    return is_python_open_call(receiver) or (
+        isinstance(receiver, ast.Name) and receiver.id in file_handles
+    )
+
+
+def assigned_names_containing(tree, target_node):
+    """Find direct assignment targets whose value contains target_node."""
+    names = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        if target_node not in ast.walk(node.value):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        names.update(target.id for target in targets if isinstance(target, ast.Name))
+    return names
+
+
+def extract_python_literal_line_changes(source):
+    """Count literal file edits in a Python heredoc without running the script."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, TypeError):
+        return 0, 0
+
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    file_handles = collect_python_file_handles(tree)
+    file_writes = [
+        call for call in calls if is_python_file_write_call(call, file_handles)
+    ]
+    if not file_writes:
+        return 0, 0
+
+    constants = collect_static_python_strings(tree)
+    written_names = {
+        node.id
+        for call in file_writes
+        for arg in call.args
+        for node in ast.walk(arg)
+        if isinstance(node, ast.Name)
+    }
+    written_node_ids = {
+        id(node)
+        for call in file_writes
+        for arg in call.args
+        for node in ast.walk(arg)
+    }
+    lines_added = 0
+    lines_removed = 0
+    for call in calls:
+        if not isinstance(call.func, ast.Attribute):
+            continue
+        if call.func.attr == "replace" and len(call.args) >= 2:
+            assigned_names = assigned_names_containing(tree, call)
+            if id(call) not in written_node_ids and not (
+                assigned_names & written_names
+            ):
+                continue
+            old = resolve_static_python_string(call.args[0], constants)
+            new = resolve_static_python_string(call.args[1], constants)
+            if old is not None and new is not None:
+                lines_removed += count_text_lines(old)
+                lines_added += count_text_lines(new)
+        elif (
+            call in file_writes
+            and call.func.attr in {"write", "write_text"}
+            and call.args
+        ):
+            content = resolve_static_python_string(call.args[0], constants)
+            if content is not None:
+                lines_added += count_text_lines(content)
+    return lines_added, lines_removed
+
+
+def extract_bash_line_changes(command):
+    """Recover deterministic line changes from common Claude Bash write patterns."""
+    lines_added = 0
+    lines_removed = 0
+    files_touched = set()
+
+    for command_line, body in iter_shell_heredocs(command) or ():
+        if not is_literal_shell_heredoc(command_line):
+            continue
+        if SHELL_CAT_COMMAND_RE.search(command_line):
+            if SHELL_PIPE_RE.search(command_line):
+                continue
+            target = extract_shell_output_target(command_line)
+            lines_added += count_text_lines(body)
+            if target:
+                files_touched.add(target)
+        elif SHELL_PYTHON_COMMAND_RE.search(command_line):
+            added, removed = extract_python_literal_line_changes(body)
+            lines_added += added
+            lines_removed += removed
+
+    return lines_added, lines_removed, files_touched
 
 
 def iter_tool_use_blocks(message):
@@ -745,37 +569,6 @@ def iter_tool_use_blocks(message):
     for block in content:
         if isinstance(block, dict) and block.get("type") == "tool_use":
             yield block
-
-
-def iter_message_text_fragments(message):
-    if not isinstance(message, dict):
-        return
-
-    content = message.get("content")
-    if isinstance(content, str):
-        yield content
-        return
-
-    if not isinstance(content, list):
-        return
-
-    for block in content:
-        if isinstance(block, dict) and block.get("type") == "text":
-            text = block.get("text")
-            if isinstance(text, str) and text:
-                yield text
-
-
-def accumulate_command_skill_usage(day, ts, message):
-    for fragment in iter_message_text_fragments(message):
-        for raw_name in re.findall(r"<command-name>/([^<\s]+)</command-name>", fragment):
-            skill_name = raw_name.strip()
-            if not skill_name:
-                continue
-            day["skill_counts"][skill_name] += 1
-            previous = day["skill_last_used"].get(skill_name)
-            if previous is None or ts > previous:
-                day["skill_last_used"][skill_name] = ts
 
 
 def iter_assistant_messages(entry):
@@ -861,9 +654,6 @@ def accumulate_day_stats(
     if msg_type == "user":
         day["events"].append(("user_message", ts))
         day["user_msgs"] += 1
-        message = entry.get("message")
-        if isinstance(message, dict):
-            accumulate_command_skill_usage(day, ts, message)
         if project_dir:
             day["projects"].add(project_dir)
         return
@@ -893,14 +683,6 @@ def accumulate_day_stats(
             if name:
                 day["tool_counts"][name] += 1
 
-            if name == "Skill":
-                skill_name = inp.get("skill", "")
-                if skill_name:
-                    day["skill_counts"][skill_name] += 1
-                    previous = day["skill_last_used"].get(skill_name)
-                    if previous is None or ts > previous:
-                        day["skill_last_used"][skill_name] = ts
-
             file_path = inp.get("file_path", "")
             if file_path:
                 day["files_touched"].add(file_path)
@@ -913,6 +695,13 @@ def accumulate_day_stats(
             elif name == "Write":
                 content = inp.get("content", "")
                 day["lines_added"] += len(content.splitlines()) if content else 0
+            elif name == "Bash":
+                added, removed, bash_files = extract_bash_line_changes(
+                    inp.get("command", "")
+                )
+                day["lines_added"] += added
+                day["lines_removed"] += removed
+                day["files_touched"].update(bash_files)
 
 
 def build_stats_from_day(data, max_minutes):
@@ -930,6 +719,11 @@ def build_stats_from_day(data, max_minutes):
     )
 
     return {
+        "reasoning_version": "claude-reasoning.1",
+        "reasoning_tokens": None,
+        "reasoning_status": "not_reported",
+        "reasoning_event_count": 0,
+        "reasoning_output_tokens": None,
         "coding_time_mins": coding_time_mins,
         "ai_time_mins": ai_time_mins,
         "tokens_used": data["input_tokens"] + data["output_tokens"],
@@ -949,14 +743,20 @@ def build_stats_from_day(data, max_minutes):
         "projects": len(data["projects"]),
         "tool_calls": data["tool_calls"],
         "tool_breakdown": build_tool_breakdown(data["tool_counts"]),
-        "skill_breakdown": build_skill_breakdown(
-            data["skill_counts"], data["skill_last_used"]
-        ),
         "files_touched": len(data["files_touched"]),
         "first_event_at": events[0][1].isoformat(),
         "last_event_at": events[-1][1].isoformat(),
         "engaged_windows": windows_to_payload(windows),
     }
+
+
+
+def require_reasoning_ack(payload, response):
+    version = payload.get("reasoning_version")
+    if version and (not isinstance(response, dict) or response.get("reasoning_version") != version
+                    or "checkin" not in response or response.get("skipped")):
+        raise RuntimeError("Server has not acknowledged reasoning coverage; update server before collector and retry")
+    return response
 
 
 def post_checkin(api, payload):
@@ -967,7 +767,10 @@ def post_checkin(api, payload):
         method="POST",
     )
     try:
-        urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT)
+        response = urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT)
+        body = response.read().decode("utf-8", errors="replace")
+        parsed = json.loads(body) if body else {}
+        return require_reasoning_ack(payload, parsed if isinstance(parsed, dict) else {})
     except urllib.error.HTTPError as error:
         body = ""
         try:
@@ -1044,12 +847,91 @@ def namespaced_session_id(session_id):
     return f"claude:{session_id}"
 
 
+def post_cached_session(config, payload, send):
+    """Deduplicate acknowledged session/day payloads across hook and daemon.
+
+    Persist hashes and acknowledgment status, never tokens or session metrics. Holding the lock
+    through the request prevents two processes from sending the same snapshot.
+    Full rescans bypass the cache; failures and server debounce remain retryable.
+    """
+    source = payload.get("source", "claude_code")
+    cache_path = os.path.join(AGENTBOARD_DIR, f"upload-cache.{source}.{HOST_ID}.json")
+    os.makedirs(AGENTBOARD_DIR, exist_ok=True)
+    with open(cache_path + ".lock", "a", encoding="utf-8") as lock:
+        try:
+            import fcntl
+        except ImportError:
+            # Without cross-process locking, preserve uploads rather than risk
+            # losing cache updates. The existing file-signature cache still works.
+            return send(payload)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            with open(cache_path, encoding="utf-8") as f:
+                cached = json.load(f)
+            if not isinstance(cached, dict):
+                cached = {}
+        except (OSError, ValueError):
+            cached = {}
+
+        identity = [
+            config["api"], config["token"], payload.get("device_name", ""),
+            payload.get("platform", ""), payload["session_id"], payload["date"],
+        ]
+        key = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(json.dumps(
+            dict(payload, full_rescan=False), sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")).hexdigest()
+        previous = cached.get(key)
+        if (
+            not payload.get("full_rescan")
+            and isinstance(previous, dict)
+            and previous.get("digest") == digest
+        ):
+            return {
+                "ok": True, "skipped": "unchanged_payload",
+                "shadow_status": previous.get("shadow_status"),
+                "reasoning_version": payload.get("reasoning_version"),
+            }
+
+        response = require_reasoning_ack(payload, send(payload))
+        # A successful HTTP status can mean that V1 was debounced, or that the
+        # V2 write is unsupported. Neither acknowledges the entire snapshot.
+        if (
+            not isinstance(response, dict)
+            or "checkin" not in response
+            or response.get("skipped")
+        ):
+            return response
+        if payload.get("measurement_version") and response.get("shadow_status") not in (
+            "accepted", "already_current", "rejected_older_revision"
+        ):
+            return response
+        cached[key] = {"digest": digest, "shadow_status": response.get("shadow_status")}
+        # Bound the optimization cache. Eviction only causes an extra upload.
+        while len(cached) > 10000:
+            del cached[next(iter(cached))]
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=AGENTBOARD_DIR,
+                prefix=".upload-cache-", delete=False,
+            ) as f:
+                temporary_path = f.name
+                json.dump(cached, f, sort_keys=True)
+            os.replace(temporary_path, cache_path)
+        except OSError as error:
+            log_sync(f"failed to save upload cache: {error}")
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+        return response
+
+
 def post_session(
-    config, session_id, date_str, stats, installed_skills=None, full_rescan=False
+    config, session_id, date_str, stats, full_rescan=False
 ):
-    installed_skill_snapshots = build_installed_skill_snapshots(installed_skills or [])
-    post_checkin(
-        config["api"],
+    return post_cached_session(
+        config,
         {
             "token": config["token"],
             "device_name": config.get("device_name", ""),
@@ -1065,6 +947,11 @@ def post_session(
             "cache_read_tokens": stats["cache_read_tokens"],
             "cache_creation_tokens": stats["cache_creation_tokens"],
             "thoughts_tokens": 0,
+            "reasoning_version": "claude-reasoning.1",
+            "reasoning_tokens": None,
+            "reasoning_status": "not_reported",
+            "reasoning_event_count": 0,
+            "reasoning_output_tokens": None,
             "tool_tokens": 0,
             "lines_changed": stats["lines_changed"],
             "lines_added": stats["lines_added"],
@@ -1075,9 +962,6 @@ def post_session(
             "projects": stats["projects"],
             "tool_calls": stats["tool_calls"],
             "tool_breakdown": stats.get("tool_breakdown", []),
-            "skill_breakdown": stats.get("skill_breakdown", []),
-            "installed_skills": installed_skills or [],
-            "installed_skill_snapshots": installed_skill_snapshots,
             "collector_version": __version__,
             "full_rescan": full_rescan,
             "files_touched": stats["files_touched"],
@@ -1085,6 +969,7 @@ def post_session(
             "last_event_at": stats["last_event_at"],
             "engaged_windows": stats["engaged_windows"],
         },
+        lambda payload: post_checkin(config["api"], payload),
     )
 
 
@@ -1187,7 +1072,8 @@ def load_sync_state():
     files = raw_state.get("files")
     if isinstance(files, dict):
         if raw_state.get("_collector_version") != __version__:
-            if __version__ in REPARSE_ON_UPGRADE_RELEASES:
+            if any(str(raw_state.get("_collector_version") or "") < release <= __version__
+                   for release in REPARSE_ON_UPGRADE_RELEASES):
                 log_sync(f"collector upgraded to {__version__}; invalidating sync cache")
                 return state_path, {}, True
             log_sync(f"collector upgraded to {__version__}; preserving sync cache")
@@ -1198,7 +1084,8 @@ def load_sync_state():
         if isinstance(key, str) and key != "_collector_version"
     }
     if legacy_files:
-        if __version__ in REPARSE_ON_UPGRADE_RELEASES:
+        if any(str(raw_state.get("_collector_version") or "") < release <= __version__
+               for release in REPARSE_ON_UPGRADE_RELEASES):
             log_sync(f"collector upgraded to {__version__}; invalidating legacy sync cache")
             return state_path, {}, True
         log_sync(f"collector upgraded to {__version__}; preserving legacy sync cache")
@@ -1309,8 +1196,6 @@ def build_summary(transcript_dir, target_dates=None):
             "projects": set(),
             "tool_calls": 0,
             "tool_counts": defaultdict(int),
-            "skill_counts": defaultdict(int),
-            "skill_last_used": {},
             "files_touched": set(),
             "session_count": 0,
         }
@@ -1369,12 +1254,6 @@ def build_summary(transcript_dir, target_dates=None):
             merged["tool_calls"] += data["tool_calls"]
             for tool_name, count in data["tool_counts"].items():
                 merged["tool_counts"][tool_name] += count
-            for skill_name, count in data["skill_counts"].items():
-                merged["skill_counts"][skill_name] += count
-            for skill_name, last_used in data["skill_last_used"].items():
-                previous = merged["skill_last_used"].get(skill_name)
-                if previous is None or last_used > previous:
-                    merged["skill_last_used"][skill_name] = last_used
             merged["files_touched"].update(data["files_touched"])
             merged["session_count"] += 1
 
@@ -1440,9 +1319,6 @@ def build_summary(transcript_dir, target_dates=None):
             "projects": len(merged["projects"]),
             "tool_calls": merged["tool_calls"],
             "tool_breakdown": build_tool_breakdown(merged["tool_counts"]),
-            "skill_breakdown": build_skill_breakdown(
-                merged["skill_counts"], merged["skill_last_used"]
-            ),
             "files_touched": len(merged["files_touched"]),
         }
 
@@ -1569,29 +1445,16 @@ def sync_mode(transcript_dir, verbose=False, force_rescan=False):
             current_session_ids.add(session_id)
             project_dir = infer_project_dir(transcript, transcript_dir)
             raw_days = parse_transcript_events(transcript, project_dir)
-            project_roots = {
-                project
-                for data in raw_days.values()
-                for project in data.get("projects", set())
-                if project and os.path.isdir(project)
-            }
-            if not project_roots:
-                inferred_root = infer_project_root(transcript, transcript_dir)
-                if inferred_root:
-                    project_roots.add(inferred_root)
-            installed_skills = collect_installed_skills(sorted(project_roots))
-            installed_skills_payload = get_inventory_upload_payload(
-                installed_skills, sorted(project_roots)
-            )
             day_stats = {}
             for date_str, data in raw_days.items():
                 stats = build_stats_from_day(data, MAX_MINS_PER_DAY)
                 if stats:
                     day_stats[date_str] = stats
+            upload_settled = True
             for date_str, stats in day_stats.items():
                 if verbose:
                     log_sync(
-                        "posting "
+                        "checking upload "
                         f"{transcript} date={date_str} "
                         f"coding={stats.get('coding_time_mins', 0)} "
                         f"messages={stats.get('messages', 0)} "
@@ -1602,20 +1465,25 @@ def sync_mode(transcript_dir, verbose=False, force_rescan=False):
                         f"last={stats.get('last_event_at')} "
                         f"windows={len(stats.get('engaged_windows', []) or [])}"
                     )
-                post_session(
+                response = post_session(
                     config,
                     session_id,
                     date_str,
                     stats,
-                    installed_skills=installed_skills_payload,
                     full_rescan=full_rescan_mode,
                 )
-                synced += 1
+                if not isinstance(response, dict) or (
+                    "checkin" not in response and response.get("skipped") != "unchanged_payload"
+                ):
+                    upload_settled = False
+                if not isinstance(response, dict) or response.get("skipped") != "unchanged_payload":
+                    synced += 1
         except Exception as error:
             log_sync_error(f"failed to sync {transcript}", error)
             errors += 1
             continue
-        next_state[transcript] = signature
+        if upload_settled:
+            next_state[transcript] = signature
 
     if full_rescan_mode:
         try:
@@ -1733,10 +1601,7 @@ def main():
         return 0
 
     project_dir = args[2] if len(args) > 2 and args[2] else ""
-    project_roots = [project_dir] if project_dir else []
     log_sync(f"collector version {__version__}")
-    installed_skills = collect_installed_skills(project_roots)
-    installed_skills_payload = get_inventory_upload_payload(installed_skills, project_roots)
     day_stats = parse_transcript(transcript, project_dir)
 
     for date_str, stats in day_stats.items():
@@ -1746,14 +1611,12 @@ def main():
                 session_id,
                 date_str,
                 stats,
-                installed_skills=installed_skills_payload,
                 full_rescan=False,
             )
         except Exception as error:
             log_sync_error(f"failed to post session {session_id}:{date_str}", error)
 
     return 0
-
 
 
 if __name__ == "__main__":
