@@ -6,7 +6,7 @@ This document describes exactly what AgentBoard collectors read, what they uploa
 
 1. **Local-first.** All log parsing happens on your machine. Raw logs are never transmitted.
 2. **Metadata only.** Only aggregate statistics (counts, durations, token numbers) are uploaded.
-3. **Auditable.** Collectors are standalone Python scripts with zero external dependencies. What you read is what runs.
+3. **Auditable.** Collectors are standalone Python scripts with no pip dependencies. Compressed Codex logs need Python's optional `compression.zstd` module or an installed `zstd` executable; ordinary logs do not. What you read is what runs.
 4. **Dry-run before trust.** Every collector supports `--summary`, which prints the exact aggregate locally without uploading.
 
 ## What Collectors Read (Locally)
@@ -24,6 +24,8 @@ Collectors scan session logs written by AI coding tools:
 | OpenClaw | `~/.openclaw`, `$OPENCLAW_HOME`, `$OPENCLAW_DIR` |
 
 Reading these files locally is necessary to compute statistics. The contents of these files — your prompts, the assistant's replies, your code — are parsed in memory and discarded. They are not stored by the collector and not transmitted.
+
+Codex scans both `.jsonl` and `.jsonl.zst` in active and archived session roots. Decompression runs locally and never overwrites the source. A decoded-content SHA-256 digest is kept only in local sync state to recognize a previously acknowledged session after compression or archival. This content digest is never uploaded. Missing decoders and corrupt files produce an incomplete-scan warning and remain retryable.
 
 The Kimi collector discovers sessions with the `wire.jsonl` glob above and does not read `~/.kimi-code/credentials`, `server.token`, or `session_index.jsonl`. It reads only top-level `usage.record` entries with `usageScope=turn`, structural user-turn envelopes, and structural tool-call names/ids; prompt text, tool arguments, code, descriptions, and traces are ignored.
 
@@ -43,6 +45,12 @@ One JSON payload per session/day, containing only:
 
 **Tokens**
 - `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `thoughts_tokens`, `tool_tokens`, `provider_total_tokens`, `tokens_used`
+
+**Codex measurement metadata**
+- `measurement_version`, `measurement_revision`, `measurement_status`, `accounting_method` — algorithm identifiers and attribution-quality labels.
+- `effective_provider_total_tokens`, `effective_input_tokens`, `effective_output_tokens`, `effective_cache_read_tokens`, `effective_ai_time_mins` — counts and derived minutes attributed by the counter policy; unresolved values may be `null`. These are not a measurement of hardware compute or developer productivity.
+- `unattributed_tokens`, `unattributed_input_tokens`, `unattributed_output_tokens`, `unattributed_cache_read_tokens`, `token_event_count`, `counter_epoch_count` — numeric diagnostics for ambiguous counters and counter resets.
+- `measurement_digest` — SHA-256 of numeric measurement fields and fixed accounting labels only. Unlike the local content digest, this aggregate-only digest is uploaded for revision validation. It contains no log text, paths, session IDs, or timestamps.
 
 **Activity counts**
 - `messages`, `assistant_messages`, `tool_calls`
@@ -77,7 +85,8 @@ See [docs/data-fields.md](./docs/data-fields.md) for the complete field-by-field
 Collectors keep their own state under `~/.agentboard/`:
 
 - `config.json` — API endpoint, device token, device name
-- `*-sync-state.*.json` — which sessions were already synced (ids and signatures, no content)
+- `*-sync-state.*.json` — which sessions were already synced (local paths, ids, signatures, and Codex decoded-content hashes; no raw content)
+- `upload-cache.*.json` — hashes and acknowledgement status used to skip unchanged uploads; no raw content or credential values
 - `logs/*.log` — sync logs, rotated at 10 MB
 - `inventory-cache-claude.json` — legacy skill metadata from older releases; the retired collector path no longer reads or writes it. Users can remove this obsolete file locally without losing token or session sync state.
 

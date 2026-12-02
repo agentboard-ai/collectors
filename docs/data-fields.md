@@ -40,6 +40,31 @@ If a field is not in this table, it is not uploaded.
 | `provider_total_tokens` | int | canonical total — see [token-accounting.md](./token-accounting.md) |
 | `tokens_used` | int | legacy: input + output, no cache |
 
+## Codex Measurement Metadata
+
+These fields mirror the installer-distributed collector's `codex-v2-shadow.7` policy. They describe attribution of token counters; they do not estimate hardware compute. `effective_*` input still includes cached input, and cached tokens must not be added to the provider total again. A `null` effective value means unresolved, not zero. No reasoning-token fix is included in this release.
+
+| Field | Type | Contents |
+| --- | --- | --- |
+| `measurement_version` | string | accounting policy identifier |
+| `measurement_revision` | int | policy revision |
+| `measurement_status` | string | `verified`, `partial`, `unresolved`, or `empty` |
+| `measurement_digest` | string | SHA-256 of numeric measurement fields and fixed accounting labels; no raw text, paths, session IDs, or timestamps |
+| `accounting_method` | string | fixed algorithm labels used to attribute counters |
+| `effective_provider_total_tokens` | int or null | attributed input + output |
+| `effective_input_tokens` | int or null | attributed input, including cache |
+| `effective_output_tokens` | int or null | attributed output |
+| `effective_cache_read_tokens` | int or null | informational subset of attributed input |
+| `effective_ai_time_mins` | number or null | derived output-time estimate |
+| `unattributed_tokens` | int | unattributed input + output |
+| `unattributed_input_tokens` | int | input not safely attributable |
+| `unattributed_output_tokens` | int | output not safely attributable |
+| `unattributed_cache_read_tokens` | int | cached input not safely attributable |
+| `token_event_count` | int | processed token events |
+| `counter_epoch_count` | int | counter epochs, including detected resets |
+
+The separate decoded-content digest used for compressed-file deduplication, logical file identity, file signature, and scan diagnostics stay local and are not payload fields.
+
 ## Activity Counts
 
 | Field | Type | Contents | Privacy note |
