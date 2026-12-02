@@ -39,7 +39,6 @@ O AgentBoard envia **apenas metadados agregados de uso**:
 - contagens de mensagens, chamadas de ferramentas, **nomes** das ferramentas mais usadas com contagens
 - linhas adicionadas / removidas (contagens das ferramentas de edição)
 - **contagens** de projetos e arquivos tocados — nunca seus nomes ou caminhos
-- uso de skills (Claude Code): nomes/chaves de skills vindos de metadados públicos do `SKILL.md` e contagens de uso
 - versão do coletor
 
 ## O Que Nunca Sai da Sua Máquina

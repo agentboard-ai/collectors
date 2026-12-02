@@ -22,7 +22,6 @@ Collectors scan session logs written by AI coding tools:
 | Kimi Code | `~/.kimi-code/sessions/*/session_*/agents/*/wire.jsonl`, `$KIMI_CODE_DIR`, `$KIMI_CODE_HOME` |
 | OpenCode | `~/.local/share/opencode`, `$OPENCODE_HOME`, `$OPENCODE_DB` |
 | OpenClaw | `~/.openclaw`, `$OPENCLAW_HOME`, `$OPENCLAW_DIR` |
-| Skills (Claude Code) | `~/.claude/skills`, `~/.codex/skills`, project-level `.claude/skills` (`SKILL.md` metadata only) |
 
 Reading these files locally is necessary to compute statistics. The contents of these files — your prompts, the assistant's replies, your code — are parsed in memory and discarded. They are not stored by the collector and not transmitted.
 
@@ -52,8 +51,7 @@ One JSON payload per session/day, containing only:
 - `projects` — **count** of distinct projects touched
 - `files_touched` — **count** of distinct files touched
 
-**Skills (Claude Code / Cowork only)**
-- `skill_breakdown` and `installed_skills` — skill names/keys and descriptions taken from `SKILL.md` frontmatter (metadata that is public by design in skill repositories), usage counts, and — where a skill lives in a git repo — the `owner/repo` slug inferred from the git remote. No skill body content, no credentials, no local paths.
+Skill telemetry has been retired in the 2026-12-02 Claude/Cowork collector release. These collectors no longer scan skill directories or read skill manifests, extract invoked skill names, or upload skill usage/inventory fields. A generic `Skill` tool-call count can remain in `tool_breakdown`; it does not include which skill ran. Older installed collectors may still send the retired fields until upgraded; the companion server update discards them. Removing collection does not itself delete previously stored server records.
 
 See [docs/data-fields.md](./docs/data-fields.md) for the complete field-by-field reference.
 
@@ -65,7 +63,8 @@ See [docs/data-fields.md](./docs/data-fields.md) for the complete field-by-field
 - Terminal output
 - Environment variable values
 - Usernames, emails, raw machine identifiers, IP-derived identity
-- Git credentials or full remote URLs (only `owner/repo` slugs for installed skills, as described above)
+- Skill names, descriptions, repository references, and installation inventories
+- Git credentials or remote URLs
 
 ## Authentication
 
@@ -80,7 +79,7 @@ Collectors keep their own state under `~/.agentboard/`:
 - `config.json` — API endpoint, device token, device name
 - `*-sync-state.*.json` — which sessions were already synced (ids and signatures, no content)
 - `logs/*.log` — sync logs, rotated at 10 MB
-- `inventory-cache-*.json` — cached skill metadata
+- `inventory-cache-claude.json` — legacy skill metadata from older releases; the retired collector path no longer reads or writes it. Users can remove this obsolete file locally without losing token or session sync state.
 
 Delete `~/.agentboard/` at any time to remove all local state ([UNINSTALL.md](./UNINSTALL.md)).
 

@@ -10,7 +10,7 @@ Collectors are keyed to each tool's local session **store**, not to a particular
 - **Format:** JSONL transcripts, one file per session
 - **Session namespace:** `claude:<session_id>`
 - **Trigger:** Claude Code `Stop` hook (`hook.sh`) + 180 s daemon
-- **Extras:** skill usage tracking (`SKILL.md` metadata from `~/.claude/skills`, `~/.codex/skills`, and project-level `.claude/skills`), line-change counts from Edit/Write tool calls
+- **Extras:** line-change counts from Edit/Write tool calls
 - **Token policy:** cache fields separate; `provider_total = input + output + cache_read + cache_creation`
 
 ## Codex — `collect_codex.py`
