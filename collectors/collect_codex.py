@@ -33,13 +33,14 @@ HUMAN_TOKENS_PER_MIN = 300
 SYNC_INTERVAL_SECS = 300
 CODEX_IDLE_GAP_SECS = 10 * 60
 SESSION_TAIL_SECS = 2 * 60
-AGENTBOARD_SCRIPT_RELEASE = "2026-12-02"
+AGENTBOARD_SCRIPT_RELEASE = "2026-12-02:reasoning.1"
 __version__ = AGENTBOARD_SCRIPT_RELEASE
 CODEX_MEASUREMENT_VERSION = "codex-v2-shadow.7"
 CODEX_MEASUREMENT_REVISION = 7
 # Transport-only releases preserve parser signatures; bump this date when
 # historical metrics must be reparsed. Measurement revisions still invalidate.
-CODEX_SYNC_STATE_VERSION = f"2026-09-16:{CODEX_MEASUREMENT_VERSION}"
+CODEX_REASONING_VERSION = "codex-reasoning.1"
+CODEX_SYNC_STATE_VERSION = f"2026-12-02:{CODEX_MEASUREMENT_VERSION}:{CODEX_REASONING_VERSION}"
 SHADOW_SETTLED_STATUSES = (
     "accepted",
     "already_current",
@@ -290,6 +291,10 @@ def new_day():
         "unattributed_input_tokens": 0,
         "unattributed_output_tokens": 0,
         "unattributed_cache_read_tokens": 0,
+        "reasoning_tokens": 0,
+        "reasoning_known_events": 0,
+        "reasoning_missing_events": 0,
+        "reasoning_seen": False,
         "accounting_methods": set(),
         "token_event_count": 0,
         "counter_epoch_count": 0,
@@ -464,8 +469,76 @@ def token_usage_from_entry(entry):
     raw_last_usage = info.get("last_token_usage")
     last_usage = usage_tuple(raw_last_usage) if isinstance(raw_last_usage, dict) else None
 
-    return {"total": total_usage, "last": last_usage}
+    return {
+        "total": total_usage, "last": last_usage,
+        "reasoning_total": reasoning_count(info.get("total_token_usage")),
+        "reasoning_last": reasoning_count(raw_last_usage),
+    }
 
+
+
+def reasoning_count(usage):
+    """Only structured, nonnegative integer counts; never inspect reasoning text."""
+    if not isinstance(usage, dict):
+        return None
+    value = usage.get("reasoning_output_tokens")
+    output = usage.get("output_tokens")
+    if (isinstance(value, int) and not isinstance(value, bool)
+            and isinstance(output, int) and not isinstance(output, bool)
+            and 0 <= value <= output):
+        return value
+    return None
+
+
+def add_reasoning_usage(day, usage, previous, method, effective_output):
+    current = usage.get("reasoning_total")
+    last = usage.get("reasoning_last")
+    day["reasoning_seen"] |= current is not None or last is not None
+    if method in ("inherited_history", "unresolved_lineage", "legacy_fork_without_boundary", "two_meta_no_gap_unresolved"):
+        return
+    if method == "duplicate_total":
+        return  # A repeated cumulative counter never contributes twice.
+
+    known = None
+    complete = False
+    if method == "cumulative_delta" and previous is not None:
+        prior = previous.get("reasoning_total")
+        if current is not None and prior is not None and 0 <= current - prior <= effective_output:
+            known, complete = current - prior, True
+    elif method in ("last_usage", "last_usage_after_reset"):
+        if last is not None:
+            known, complete = last, True
+        elif current is not None and usage["total"][1] == effective_output:
+            known, complete = current, True
+
+    # Following a missing counter, a valid last call is a known subset only.
+    if known is None and last is not None and usage.get("last") is not None:
+        last_output = usage["last"][1]
+        if 0 < last_output <= effective_output:
+            known, complete = last, last_output == effective_output
+    if known is not None and known <= effective_output:
+        day["reasoning_tokens"] += known
+        day["reasoning_known_events"] += 1
+    if not complete:
+        day["reasoning_missing_events"] += 1
+
+
+def reasoning_metadata(data):
+    known = data["reasoning_known_events"] > 0
+    uncertain = (data["reasoning_missing_events"] > 0
+                 or data["has_unresolved_lineage"]
+                 or data["unattributed_output_tokens"] > 0)
+    if known:
+        status = "partial" if uncertain else "reported"
+    else:
+        status = "partial" if data["reasoning_seen"] else "not_reported"
+    return {
+        "reasoning_version": CODEX_REASONING_VERSION,
+        "reasoning_tokens": data["reasoning_tokens"] if known else None,
+        "reasoning_status": status,
+        "reasoning_event_count": data["token_event_count"],
+        "reasoning_output_tokens": data["effective_output_tokens"],
+    }
 
 def rollout_ordinal(entry):
     value = entry.get("ordinal")
@@ -1256,7 +1329,7 @@ def finalize_days(days, max_minutes, include_tombstones=False):
                     "output_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_creation_tokens": 0,
-                    "thoughts_tokens": 0,
+                    "thoughts_tokens": data["reasoning_tokens"],
                     "tool_tokens": 0,
                     "lines_changed": 0,
                     "lines_added": 0,
@@ -1271,6 +1344,7 @@ def finalize_days(days, max_minutes, include_tombstones=False):
                     "last_event_at": None,
                     "engaged_windows": [],
                     **measurement_metadata(data),
+                    **reasoning_metadata(data),
                 }
             continue
 
@@ -1292,7 +1366,7 @@ def finalize_days(days, max_minutes, include_tombstones=False):
             "output_tokens": data["output_tokens"],
             "cache_read_tokens": data["cache_read_tokens"],
             "cache_creation_tokens": data["cache_creation_tokens"],
-            "thoughts_tokens": 0,
+            "thoughts_tokens": data["reasoning_tokens"],
             "tool_tokens": 0,
             "lines_changed": data["lines_added"] - data["lines_removed"],
             "lines_added": data["lines_added"],
@@ -1307,6 +1381,7 @@ def finalize_days(days, max_minutes, include_tombstones=False):
             "last_event_at": events[-1][1].isoformat(),
             "engaged_windows": windows_to_payload(windows),
             **measurement_metadata(data),
+            **reasoning_metadata(data),
         }
 
     return results
@@ -1327,6 +1402,7 @@ def parse_session_events(session_file, snapshot=None):
     lineage_plan = session_lineage_plan(entries, skip_before_line)
     prev_input_tokens, prev_output_tokens, prev_cached_input_tokens = token_baseline
     v2_prev_total = token_baseline if any(token_baseline) else None
+    reasoning_previous = None
 
     message_candidates = extract_message_candidates(
         entries, session_id, skip_before_line
@@ -1394,6 +1470,9 @@ def parse_session_events(session_file, snapshot=None):
             unresolved_day["unattributed_input_tokens"] += unattributed[0]
             unresolved_day["unattributed_output_tokens"] += unattributed[1]
             unresolved_day["unattributed_cache_read_tokens"] += unattributed[2]
+            unresolved_day["reasoning_seen"] |= (
+                usage.get("reasoning_total") is not None or usage.get("reasoning_last") is not None
+            )
             unresolved_day["accounting_methods"].add(method)
             if unresolved_day["token_event_count"] == 0 or new_epoch:
                 unresolved_day["counter_epoch_count"] += 1
@@ -1409,6 +1488,9 @@ def parse_session_events(session_file, snapshot=None):
                     session_cwd = payload.get("cwd") or session_cwd
                 elif not session_cwd:
                     session_cwd = payload.get("cwd") or entry.get("cwd") or session_cwd
+                prefix_usage = token_usage_from_entry(entry)
+                if prefix_usage is not None:
+                    reasoning_previous = prefix_usage
                 continue
 
             date_key = ts.astimezone().strftime("%Y-%m-%d")
@@ -1500,6 +1582,8 @@ def parse_session_events(session_file, snapshot=None):
                         "referenced_history",
                     ):
                         day["accounting_methods"].add(lineage_mode)
+                    add_reasoning_usage(day, usage, reasoning_previous, method, effective[1])
+                    reasoning_previous = usage
                     day["effective_input_tokens"] += effective[0]
                     day["effective_output_tokens"] += effective[1]
                     day["effective_cache_read_tokens"] += effective[2]
@@ -1636,7 +1720,7 @@ def summary_mode(session_dir, verbose=False):
                 "output_tokens": data["output_tokens"],
                 "cache_read_tokens": data["cache_read_tokens"],
                 "cache_creation_tokens": data["cache_creation_tokens"],
-                "thoughts_tokens": 0,
+                "thoughts_tokens": data["reasoning_tokens"],
                 "tool_tokens": 0,
                 "lines_changed": data["lines_added"] - data["lines_removed"],
                 "lines_added": data["lines_added"],
@@ -1651,6 +1735,7 @@ def summary_mode(session_dir, verbose=False):
                 "last_event_at": events[-1][1].isoformat() if events else None,
                 "engaged_windows": windows_to_payload(session_windows),
                 **measurement_metadata(data),
+                **reasoning_metadata(data),
             }
             all_sessions.append(session_entry)
 
@@ -1668,6 +1753,9 @@ def summary_mode(session_dir, verbose=False):
             merged["unattributed_cache_read_tokens"] += data[
                 "unattributed_cache_read_tokens"
             ]
+            for key in ("reasoning_tokens", "reasoning_known_events", "reasoning_missing_events"):
+                merged[key] += data[key]
+            merged["reasoning_seen"] |= data["reasoning_seen"]
             merged["accounting_methods"].update(data["accounting_methods"])
             merged["token_event_count"] += data["token_event_count"]
             merged["counter_epoch_count"] += data["counter_epoch_count"]
@@ -1965,9 +2053,10 @@ def post_cached_session(config, payload, send):
             return {
                 "ok": True, "skipped": "unchanged_payload",
                 "shadow_status": previous.get("shadow_status"),
+                "reasoning_version": payload.get("reasoning_version"),
             }
 
-        response = send(payload)
+        response = require_reasoning_ack(payload, send(payload))
         # A successful HTTP status can mean that V1 was debounced, or that the
         # V2 write is unsupported. Neither acknowledges the entire snapshot.
         if (
@@ -2019,6 +2108,10 @@ def post_session(config, session_entry, full_rescan=False):
         "cache_read_tokens": session_entry.get("cache_read_tokens", 0),
         "cache_creation_tokens": session_entry.get("cache_creation_tokens", 0),
         "thoughts_tokens": session_entry.get("thoughts_tokens", 0),
+        **{key: session_entry.get(key) for key in (
+            "reasoning_version", "reasoning_tokens", "reasoning_status",
+            "reasoning_event_count", "reasoning_output_tokens",
+        )},
         "tool_tokens": session_entry.get("tool_tokens", 0),
         "lines_changed": session_entry["lines_changed"],
         "lines_added": session_entry["lines_added"],
@@ -2066,6 +2159,15 @@ def post_session(config, session_entry, full_rescan=False):
     )
 
 
+
+def require_reasoning_ack(payload, response):
+    version = payload.get("reasoning_version")
+    if version and (not isinstance(response, dict) or response.get("reasoning_version") != version
+                    or "checkin" not in response or response.get("skipped")):
+        raise RuntimeError("Server has not acknowledged reasoning coverage; update server before collector and retry")
+    return response
+
+
 def post_checkin(api, payload):
     req = urllib.request.Request(
         api,
@@ -2076,10 +2178,8 @@ def post_checkin(api, payload):
     try:
         response = urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT)
         body = response.read().decode("utf-8", errors="replace")
-        if not body:
-            return {}
-        parsed = json.loads(body)
-        return parsed if isinstance(parsed, dict) else {}
+        parsed = json.loads(body) if body else {}
+        return require_reasoning_ack(payload, parsed if isinstance(parsed, dict) else {})
     except urllib.error.HTTPError as error:
         body = ""
         try:

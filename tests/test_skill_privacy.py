@@ -48,7 +48,7 @@ class SkillPrivacyTest(unittest.TestCase):
         self.cowork.STATE_PATH = str(self.root / 'cowork-state.json')
         self.config = {'api': 'https://example.invalid/api/checkin', 'token': 'synthetic-token'}
         self.c.load_config = lambda: self.config
-        self.c.post_checkin = mock.Mock(return_value={'checkin': {}})
+        self.c.post_checkin = mock.Mock(side_effect=lambda api, payload: {'checkin': {}, 'reasoning_version': payload.get('reasoning_version')})
         for base in (self.root / '.claude', self.root / '.codex', self.project / '.claude', self.project / '.codex'):
             path = base / 'skills' / PRIVATE / 'SKILL.md'
             path.parent.mkdir(parents=True)

@@ -35,7 +35,8 @@ HUMAN_TOKENS_PER_MIN = 300
 CLAUDE_IDLE_GAP_SECS = 10 * 60
 SESSION_TAIL_SECS = 2 * 60
 SYNC_INTERVAL_SECS = 180
-AGENTBOARD_SCRIPT_RELEASE = "2026-12-02"
+INVENTORY_CACHE_TTL_SECS = 300
+AGENTBOARD_SCRIPT_RELEASE = "2026-12-02:reasoning.1"
 __version__ = AGENTBOARD_SCRIPT_RELEASE
 REPARSE_ON_UPGRADE_RELEASES = {"2026-05-14", "2026-08-31"}
 COMMON_CA_BUNDLE_PATHS = (
@@ -718,6 +719,11 @@ def build_stats_from_day(data, max_minutes):
     )
 
     return {
+        "reasoning_version": "claude-reasoning.1",
+        "reasoning_tokens": None,
+        "reasoning_status": "not_reported",
+        "reasoning_event_count": 0,
+        "reasoning_output_tokens": None,
         "coding_time_mins": coding_time_mins,
         "ai_time_mins": ai_time_mins,
         "tokens_used": data["input_tokens"] + data["output_tokens"],
@@ -744,6 +750,15 @@ def build_stats_from_day(data, max_minutes):
     }
 
 
+
+def require_reasoning_ack(payload, response):
+    version = payload.get("reasoning_version")
+    if version and (not isinstance(response, dict) or response.get("reasoning_version") != version
+                    or "checkin" not in response or response.get("skipped")):
+        raise RuntimeError("Server has not acknowledged reasoning coverage; update server before collector and retry")
+    return response
+
+
 def post_checkin(api, payload):
     req = urllib.request.Request(
         api,
@@ -755,7 +770,7 @@ def post_checkin(api, payload):
         response = urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT)
         body = response.read().decode("utf-8", errors="replace")
         parsed = json.loads(body) if body else {}
-        return parsed if isinstance(parsed, dict) else {}
+        return require_reasoning_ack(payload, parsed if isinstance(parsed, dict) else {})
     except urllib.error.HTTPError as error:
         body = ""
         try:
@@ -875,9 +890,10 @@ def post_cached_session(config, payload, send):
             return {
                 "ok": True, "skipped": "unchanged_payload",
                 "shadow_status": previous.get("shadow_status"),
+                "reasoning_version": payload.get("reasoning_version"),
             }
 
-        response = send(payload)
+        response = require_reasoning_ack(payload, send(payload))
         # A successful HTTP status can mean that V1 was debounced, or that the
         # V2 write is unsupported. Neither acknowledges the entire snapshot.
         if (
@@ -931,6 +947,11 @@ def post_session(
             "cache_read_tokens": stats["cache_read_tokens"],
             "cache_creation_tokens": stats["cache_creation_tokens"],
             "thoughts_tokens": 0,
+            "reasoning_version": "claude-reasoning.1",
+            "reasoning_tokens": None,
+            "reasoning_status": "not_reported",
+            "reasoning_event_count": 0,
+            "reasoning_output_tokens": None,
             "tool_tokens": 0,
             "lines_changed": stats["lines_changed"],
             "lines_added": stats["lines_added"],
