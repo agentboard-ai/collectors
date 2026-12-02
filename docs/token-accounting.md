@@ -84,3 +84,18 @@ Same Claude-style convention: cache is additive, never folded into input.
 - `ai_time_mins` — a rough estimate derived from output tokens (≈300 tokens/min reading-speed heuristic).
 
 Both are estimates by construction and documented as such.
+
+## Reasoning coverage (Codex / Claude)
+
+The `codex-reasoning.1` collector records structured `reasoning_output_tokens` as a subset of output. It applies the same attributable scope as the V2 token deltas, including resets, day boundaries, inherited prefixes and replay exclusion. **Do not add this value to output, provider total or non-cache total.** Claude Code/Cowork retain their different cache accounting formula above; the supported transcript usage records do not provide a separate structured reasoning count.
+
+New session payloads include `reasoning_tokens` (number or null), `reasoning_status`, `reasoning_version`, `reasoning_event_count` and `reasoning_output_tokens` (attributed output scope, or null for Claude).
+
+- `reported`: all attributable events in this scan supplied usable reasoning counts. Numeric zero means measured zero.
+- `partial`: only a known subset is available, or attribution is unresolved. The value may be null when none can be attributed safely.
+- `not_reported`: the source records did not supply a usable separate count. New Claude uploads use this status, with a null value and `claude-reasoning.1`.
+- `unknown_legacy`: server/UI status for records uploaded before explicit coverage existed. Legacy `thoughts_tokens=0` does not prove zero reasoning.
+
+Daily/source totals sum known counts and retain coverage. An existing display anchor may cover more history than the attributed reasoning count; the UI does not show a reasoning percentage against that larger total. Other collectors keep their existing `thoughts_tokens` behavior until they adopt an explicit coverage policy.
+
+Deploy the schema and acknowledgement-compatible server before these collectors. Codex reparses retained logs once for the new reasoning policy; Claude/Cowork preserve their file state. Logs no longer on disk remain unknown. Old servers are not accepted as successful reasoning uploads, and ordinary rescans cannot lower historical usage. Reviewed downward corrections require a new, complete repair preview including reasoning coverage. No reasoning text is read for estimation or uploaded.

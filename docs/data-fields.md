@@ -40,6 +40,31 @@ If a field is not in this table, it is not uploaded.
 | `provider_total_tokens` | int | canonical total — see [token-accounting.md](./token-accounting.md) |
 | `tokens_used` | int | legacy: input + output, no cache |
 
+## Codex Measurement Metadata
+
+These fields mirror the installer-distributed collector's `codex-v2-shadow.7` policy. They describe attribution of token counters; they do not estimate hardware compute. `effective_*` input still includes cached input, and cached tokens must not be added to the provider total again. A `null` effective value means unresolved, not zero. No reasoning-token fix is included in this release.
+
+| Field | Type | Contents |
+| --- | --- | --- |
+| `measurement_version` | string | accounting policy identifier |
+| `measurement_revision` | int | policy revision |
+| `measurement_status` | string | `verified`, `partial`, `unresolved`, or `empty` |
+| `measurement_digest` | string | SHA-256 of numeric measurement fields and fixed accounting labels; no raw text, paths, session IDs, or timestamps |
+| `accounting_method` | string | fixed algorithm labels used to attribute counters |
+| `effective_provider_total_tokens` | int or null | attributed input + output |
+| `effective_input_tokens` | int or null | attributed input, including cache |
+| `effective_output_tokens` | int or null | attributed output |
+| `effective_cache_read_tokens` | int or null | informational subset of attributed input |
+| `effective_ai_time_mins` | number or null | derived output-time estimate |
+| `unattributed_tokens` | int | unattributed input + output |
+| `unattributed_input_tokens` | int | input not safely attributable |
+| `unattributed_output_tokens` | int | output not safely attributable |
+| `unattributed_cache_read_tokens` | int | cached input not safely attributable |
+| `token_event_count` | int | processed token events |
+| `counter_epoch_count` | int | counter epochs, including detected resets |
+
+The separate decoded-content digest used for compressed-file deduplication, logical file identity, file signature, and scan diagnostics stay local and are not payload fields.
+
 ## Activity Counts
 
 | Field | Type | Contents | Privacy note |
@@ -55,15 +80,11 @@ If a field is not in this table, it is not uploaded.
 | `projects` | int | distinct projects touched | **count only — names/paths never sent** |
 | `files_touched` | int | distinct files touched | **count only — names/paths never sent** |
 
-## Skills (Claude Code / Cowork only)
+## Retired Skill Fields
 
-| Field | Type | Contents | Privacy note |
-| --- | --- | --- | --- |
-| `skill_breakdown` | array | `{skill_key, skill_name, source, count, last_used}` | names/keys from `SKILL.md` frontmatter — metadata that skill authors publish by design |
-| `installed_skills` | array | installed skill inventory (key, name, description, scope, origin repo) | `origin_repo` is the `owner/repo` slug inferred from the skill's git remote — never a full URL, never credentials, never local paths |
-| `installed_skill_snapshots` | array | `{source, scope, skill_keys}` | |
+As of the 2026-12-02 Claude/Cowork collector release, `skill_breakdown`, `installed_skills`, and `installed_skill_snapshots` are no longer collected or uploaded. Skill directories and `SKILL.md` files are no longer scanned. Ordinary token, time, message and tool-call counts continue, including the generic `Skill` tool name without its arguments or invoked skill name.
 
-> If you keep private skills whose *names* you consider sensitive, note that skill names and `SKILL.md` description lines are uploaded as part of the inventory. Skill body content is never read beyond frontmatter metadata, and never uploaded.
+The companion server update ignores these fields from older clients before persistence and upload fingerprinting, without rejecting their ordinary usage statistics. No consent switch is introduced. Removing upload support does not itself purge old server records; that is a separate deployment task.
 
 ## Inventory Mode
 
@@ -74,3 +95,15 @@ Kimi is intentionally upload/update only and never sends inventory payloads. Ser
 ## What You Will Not Find Here
 
 No prompt text, no response text, no code, no diffs, no file contents, no file/project names or paths, no terminal output, no environment variable values, no emails, no usernames, no raw machine identifiers. Parsing happens in memory on your machine and only the aggregates above are transmitted.
+
+### Explicit reasoning coverage (Codex, Claude Code and Cowork)
+
+| Field | Type | Description |
+|---|---|---|
+| `reasoning_tokens` | integer or null | Known attributed reasoning count; already inside output. Null is unknown/unreported, not zero. |
+| `reasoning_status` | string | `reported`, `partial`, or `not_reported`; server-only legacy rows use `unknown_legacy`. |
+| `reasoning_version` | string | `codex-reasoning.1` or `claude-reasoning.1`. |
+| `reasoning_event_count` | integer | Codex token-event scope used for stale-snapshot detection; zero for Claude. |
+| `reasoning_output_tokens` | integer or null | Output in the same attributed scope; null for Claude. |
+
+These fields accompany session check-ins and summary imports. They contain numeric statistics and fixed policy labels, never reasoning text. Codex also mirrors its known count into the legacy `thoughts_tokens` field. See [Token Accounting](./token-accounting.md#reasoning-coverage-codex--claude) for partial coverage and historical migration semantics.
